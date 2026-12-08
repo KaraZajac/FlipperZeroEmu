@@ -6810,6 +6810,30 @@ big lock, entry 92).
       stops the script on Linux again, as any other step does; on macOS it
       says so and goes on. `build_plugins()` alone with a compiler that
       fails: stopped, exit status 1; the setup check 60.
+202. **Reading a capture register clears its flag; doctor-firmware's Sub-GHz receives.**
+    - Doctor 006 (thedoctorz/doctor-firmware, its build of 2026-12-03) stood
+      still the moment a signal reached its CC1101: the screen as it was, its
+      Bluetooth no longer advertising, an app's loop no longer running. gdb
+      found TIM2's interrupt every time, five samples out of five, in
+      `furi_hal_subghz_capture_ISR`. Doctor's ISR acknowledges a capture by
+      reading CCRx and never clears CCxIF in SR ("Reading CCRx acknowledges
+      CCxIF"), as RM0434 allows: the flag is "cleared by software or by
+      reading the TIMx_CCRx register (input capture mode only)". The model
+      cleared it on a write to SR alone, so the flag stayed set and the
+      interrupt came back at once, for ever.
+    - `stm32wb55_tim.c`: a read of CCRx in input capture (CCxS not 00) clears
+      CCxIF. The other firmwares clear the flag in SR before they read CCRx,
+      and see no change.
+    - The smoke test before and after: the official 1.5.1 28 of 28 after;
+      Unleashed 095 the same both ways (27, and the skip of the exact-timings
+      transmission it had before); Doctor 006 from 12 passes to 17: Sub-GHz
+      receive, the transmission's timings, the SDR recording, the infrared
+      round trip, and no crash in the log. Its RFID and iButton reads still
+      fail and its NFC checks are skipped, as before the change.
+    - Found while testing KAT Pocket Remote, KAT Mobile's Bluetooth companion,
+      on Unleashed 095 and Doctor 006: its pulse stream and its transmissions
+      over the emulated Bluetooth, the same on both firmwares once Doctor
+      received.
 
 ## Things that were right the first time (and why)
 

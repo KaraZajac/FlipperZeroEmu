@@ -654,8 +654,22 @@ static uint64_t tim_read(void *opaque, hwaddr addr, unsigned size)
         break;
     case R_CNT:
         return s->running ? tim_cnt_at(s, now) : s->cnt_base;
-    case R_CCR1: case R_CCR1 + 4: case R_CCR1 + 8: case R_CCR1 + 12:
+    case R_CCR1: case R_CCR1 + 4: case R_CCR1 + 8: case R_CCR1 + 12: {
+        int ch = (addr - R_CCR1) / 4;
+        uint32_t ccmr = ch < 2 ? REG(s, R_CCMR1) : REG(s, R_CCMR2);
+
         val = s->regs[addr / 4];
+        /*
+         * In input capture, reading CCRx clears CCxIF, as on silicon (RM0434: "cleared
+         * by software or by reading the TIMx_CCRx register (input capture mode only)").
+         * doctor-firmware's Sub-GHz capture ISR acknowledges its captures only that way;
+         * with the flag left set, TIM2's interrupt came back at once, for ever, and no
+         * thread ran again.
+         */
+        if ((ccmr >> ((ch & 1) * 8)) & 3) {
+            REG(s, R_SR) &= ~(1u << (ch + 1));
+            tim_update_irq(s);
+        }
         if (wb55_tim_capture_pending(s)) {
             s->cap_unread &= ~(1u << ((addr - R_CCR1) / 4));
             if (!wb55_tim_capture_pending(s)) {
@@ -667,6 +681,7 @@ static uint64_t tim_read(void *opaque, hwaddr addr, unsigned size)
             s->cap_unread &= ~(1u << ((addr - R_CCR1) / 4));
         }
         return val;
+    }
     }
     return s->regs[addr / 4];
 }
