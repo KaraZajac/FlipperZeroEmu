@@ -227,6 +227,10 @@ struct FlipperZeroState {
     DeviceState *sd_spi;         /* the card's SPI side */
     FlipperSdSlot *sd_slot;      /* what the slot answers without a card */
     FlipperHeaderSpi *hdr_spi;   /* SPI1 on the header's pins */
+    char *subghz_link;           /* chardev id: the built-in CC1101's radio link */
+    Cc1101State *hdr_cc1101;     /* a CC1101 module on the header's SPI bus */
+    bool hdr_gdo0;               /* ... its GDO0, which drives pin 6 (PB2) */
+    bool hdr_so_low;             /* ... and its SO, low on pin 3 while selected */
     Notifier done_notifier;
     char *nvram;                 /* battery-backed state file */
     char *enclave;               /* the FUS's key store (flipper_enclave.c) */
@@ -741,14 +745,64 @@ static bool header_waits_fall(FlipperZeroState *s, int i)
  * output, and a port's reset lets go of all: so this is done again after a
  * write to MODER, and after a reset.
  */
+/*
+ * A CC1101 module on the header's SPI bus (-device cc1101,bus=spi-header,
+ * cs=4), wired as the firmwares' external-radio drivers have it: its chip
+ * select on pin 4 (PA4), its GDO0 on pin 6 (PB2).  GDO0 drives pin 6 as
+ * something the outside holds does, while the firmware does not drive the
+ * pin itself; a hold of the pin's own (`gpio 6 high`) comes first.
+ */
+#define HDR_GDO0_PIN 6
+
+static int header_hold(FlipperZeroState *s, int i)
+{
+    if (s->hdr_hold[i] == HDR_FREE && s->hdr_cc1101 &&
+        header[i].number == HDR_GDO0_PIN) {
+        return s->hdr_gdo0 ? HDR_HIGH : HDR_LOW;
+    }
+    return s->hdr_hold[i];
+}
+
 static void flipper_header_held(FlipperZeroState *s, int port)
 {
     for (int i = 0; i < HDR_PINS; i++) {
-        if (s->hdr_hold[i] != HDR_FREE && !header_driven(s, i) &&
+        int hold = header_hold(s, i);
+
+        if (hold != HDR_FREE && !header_driven(s, i) &&
             (port < 0 || port == header[i].port - 'A')) {
             qemu_set_irq(soc_in(s, header[i].port, header[i].pin),
-                         s->hdr_hold[i] == HDR_HIGH);
+                         hold == HDR_HIGH);
         }
+    }
+}
+
+/* the module's GDO0 changed: pin 6 follows it */
+static void flipper_hdr_gdo0(void *opaque, int n, int level)
+{
+    FlipperZeroState *s = opaque;
+    int port = header[header_index(HDR_GDO0_PIN)].port - 'A';
+
+    s->hdr_gdo0 = level;
+    flipper_header_held(s, port);
+    flipper_header_look(s, port);
+}
+
+/*
+ * The module transmitting: in TX, GDO0 is the chip's data input, and the
+ * drivers drive pin 6 from TIM17's update DMA (one channel loads ARR with
+ * the next duration, another writes the level to GPIOB's BSRR).  So each
+ * update's level is the transmission's, at the update's own time, which
+ * the timer has even when it replays an update late.
+ */
+static void flipper_tim17_update(void *opaque, int64_t when)
+{
+    FlipperZeroState *s = opaque;
+    int i = header_index(HDR_GDO0_PIN);
+
+    if (s->hdr_cc1101 && header_driven(s, i)) {
+        cc1101_tx_data(s->hdr_cc1101,
+                       extract32(header_port(s, i)->odr, header[i].pin, 1),
+                       when);
     }
 }
 
@@ -923,6 +977,35 @@ static bool header_spi_selected(SSIPeripheral *p)
 }
 
 /*
+ * A CC1101 module's SO (MISO, pin 3) while it is selected: low, its
+ * CHIP_RDYn.  The firmwares' cc1101 driver waits for that before each
+ * transfer (cc1101_strobe), and an external radio's drivers make the pin an
+ * input with a pull-up to see it.  Not selected, the chip lets go of SO,
+ * and the pin has what holds it, or its pull, again.
+ */
+static void flipper_hdr_cc1101_so(FlipperZeroState *s)
+{
+    int i = header_index(HDR_SPI_MISO);
+    bool low = s->hdr_cc1101 &&
+               header_spi_selected(SSI_PERIPHERAL(s->hdr_cc1101));
+
+    if (low == s->hdr_so_low) {
+        return;
+    }
+    s->hdr_so_low = low;
+    if (low) {
+        qemu_set_irq(soc_in(s, header[i].port, header[i].pin), 0);
+    } else if (s->hdr_hold[i] == HDR_FREE) {
+        object_property_set_uint(OBJECT(header_port(s, i)),
+                                 "disconnected-pins", 1u << header[i].pin,
+                                 &error_abort);
+    } else {
+        flipper_header_held(s, header[i].port - 'A');
+    }
+    flipper_header_look(s, header[i].port - 'A');
+}
+
+/*
  * The level of a device's chip select on the header's SPI bus.  A device is
  * selected while its pin is low (or high, for one whose select is that
  * way): by the firmware's drive, or by the outside's hold (a chip select
@@ -1056,6 +1139,7 @@ static void flipper_header_spi_selects(FlipperZeroState *s, int port)
                          level);
         }
     }
+    flipper_hdr_cc1101_so(s);
 }
 
 /*
@@ -1229,8 +1313,28 @@ static void flipper_machine_done(Notifier *n, void *data)
                          object_get_typename(OBJECT(p)), p->cs_index);
             exit(1);
         }
+        if (object_dynamic_cast(OBJECT(p), TYPE_CC1101)) {
+            if (s->hdr_cc1101) {
+                error_report("flipper-zero: two CC1101 on spi-header: the "
+                             "firmwares' drivers have one, its GDO0 on pin 6");
+                exit(1);
+            }
+            if (p->cs_index == HDR_GDO0_PIN) {
+                error_report("flipper-zero: a CC1101 on spi-header has its "
+                             "GDO0 on pin 6, so its chip select is on another "
+                             "pin (4: the firmwares' drivers)");
+                exit(1);
+            }
+            s->hdr_cc1101 = CC1101(p);
+            qdev_connect_gpio_out_named(DEVICE(p), "gdo0", 0,
+                                        qemu_allocate_irq(flipper_hdr_gdo0,
+                                                          s, 0));
+            s->soc.tim17.update_hook = flipper_tim17_update;
+            s->soc.tim17.update_opaque = s;
+        }
     }
     flipper_header_spi_selects(s, -1);
+    flipper_header_held(s, -1);
 }
 
 /* ADC1's inputs that are on the header, by the header's pin numbers
@@ -2354,8 +2458,9 @@ static void flipper_tim2_oc(void *opaque, int ch, bool level, int64_t when)
 /*
  * A firmware that emulates an ISO15693 card samples the NFC chip's receive
  * signal by itself: what the chip model needs of the SoC for it.  A DMA
- * request as the DMAMUX would have it (its generator 0 at a rise of the
- * pin, TIM16's compare for a sample); whether the firmware samples at all;
+ * request as the DMAMUX would have it (TIM16's compare for a sample; the
+ * pin's edges reach the DMAMUX's request generator through EXTI line 2, as
+ * on the chip); whether the firmware samples at all;
  * whether its interrupt handler has taken the samples so far, and how far
  * the CPU is with them; whether the firmware is sending.
  */
@@ -2474,6 +2579,9 @@ static void flipper_loaded(void *opaque, bool running, RunState state)
     }
     flipper_ir_idle(s->ir);             /* a signal being played ends */
     cc1101_loaded(s->cc1101);           /* GDO0, GDO2; a capture begins anew */
+    if (s->hdr_cc1101) {
+        cc1101_loaded(s->hdr_cc1101);   /* ... and the header's module's */
+    }
     flipper_ibutton_loaded(s->ibutton); /* the 1-Wire line as the key has it */
     st25r3916_loaded(s->nfc);           /* a reader's session is over */
 }
@@ -2627,7 +2735,20 @@ static void flipper_zero_init(MachineState *machine)
 
     /* ---- SPI1: CC1101 + ST25R3916 */
     SSIBus *spi1 = s->soc.spi[0].bus;
-    dev = spi_named(machine, spi1, TYPE_CC1101, 0, "subghz");
+    dev = qdev_new(TYPE_CC1101);
+    qdev_prop_set_uint8(dev, "cs", 0);
+    if (s->subghz_link) {               /* (its radio link: this one's alone) */
+        Chardev *chr = qemu_chr_find(s->subghz_link);
+
+        if (!chr) {
+            error_report("flipper-zero: subghz-link=%s: no chardev of that id",
+                         s->subghz_link);
+            exit(1);
+        }
+        qdev_prop_set_chr(dev, "link", chr);
+    }
+    object_property_add_child(OBJECT(machine), "subghz", OBJECT(dev));
+    ssi_realize_and_unref(dev, spi1, &error_fatal);
     soc_out(s, 'D', 0, qdev_get_gpio_in_named(dev, SSI_GPIO_CS, 0));
     qdev_connect_gpio_out_named(dev, "gdo0", 0, soc_in(s, 'A', 1));
     CC1101(dev)->tim = &s->soc.tim2;    /* GDO0 is also TIM2 TI2 */
@@ -2803,6 +2924,20 @@ static void flipper_set_enclave(Object *obj, const char *value, Error **errp)
 
     g_free(s->enclave);
     s->enclave = *value ? g_strdup(value) : NULL;
+}
+
+static char *flipper_get_subghz_link(Object *obj, Error **errp)
+{
+    return g_strdup(FLIPPER_ZERO(obj)->subghz_link);
+}
+
+static void flipper_set_subghz_link(Object *obj, const char *value,
+                                    Error **errp)
+{
+    FlipperZeroState *s = FLIPPER_ZERO(obj);
+
+    g_free(s->subghz_link);
+    s->subghz_link = *value ? g_strdup(value) : NULL;
 }
 
 static char *flipper_get_radio_stack(Object *obj, Error **errp)
@@ -3252,6 +3387,13 @@ static void flipper_zero_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "enclave",
         "File keeping the secure enclave's keys; made with FlipperEmu's own "
         "factory keys if it doesn't exist");
+    object_class_property_add_str(oc, "subghz-link", flipper_get_subghz_link,
+                                  flipper_set_subghz_link);
+    object_class_property_set_description(oc, "subghz-link",
+        "Chardev id for the built-in CC1101's radio link (docs/RADIO_LINK.md); "
+        "as -global cc1101.link does, but for that radio alone, so that a "
+        "CC1101 module on the header (-device cc1101,bus=spi-header) has "
+        "none of its own");
     object_class_property_add_str(oc, "radio-stack", flipper_get_radio_stack,
                                   flipper_set_radio_stack);
     object_class_property_set_description(oc, "radio-stack",

@@ -1319,7 +1319,8 @@ static void st25_tm_idle(void *opaque)
  * bits (0x02, 0x08, 0x20, 0x80: "1 out of 4"), an end (0x04).
  *
  * The samples are given eight at a time, with no timer of 9.4 us: the pin
- * is set, a rise is the generator's request, and the timer's request
+ * is set, its edges reach the request generator through EXTI line 2 as on
+ * the chip (the SoC's wb55_dma_exti_event), and the timer's request
  * follows for each slot.  The next eight wait
  * - for the firmware's interrupt handler to have taken these (the DMA's
  *   interrupt neither pending nor active);
@@ -1334,8 +1335,7 @@ static void st25_tm_idle(void *opaque)
  *   clock goes on while a busy host leaves the CPU waiting, and the thread
  *   is slow the first time its code runs (it is translated then).
  */
-#define V_REQ_EDGE   1                  /* DMAMUX: request generator 0 */
-#define V_REQ_SAMPLE 33                 /* ... TIM16's channel 1 */
+#define V_REQ_SAMPLE 33                 /* DMAMUX: TIM16's channel 1 */
 #define V_POLL_NS    (20 * SCALE_US)
 #define V_BYTE_NS    75516              /* eight slots: 1024 / 13.56 MHz */
 #define V_BUSY_NS    (400 * SCALE_US)   /* a CPU that does not sleep: its
@@ -1348,9 +1348,6 @@ static void st25_v_level(St25r3916State *s, bool level)
     if (level != s->v_level) {
         s->v_level = level;
         qemu_set_irq(s->irq, level);
-        if (level && s->v_request) {
-            s->v_request(s->v_opaque, V_REQ_EDGE);
-        }
     }
 }
 

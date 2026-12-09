@@ -6835,6 +6835,68 @@ big lock, entry 92).
       over the emulated Bluetooth, the same on both firmwares once Doctor
       received.
 
+203. **A CC1101 module on the header, and both radios at once.**
+    - `run --spi cc1101` puts a second CC1101, the same model, on the header's
+      SPI bus, wired as the firmwares' drivers for an external radio
+      (`cc1101_ext`) have it: its chip select on pin 4 (PA4), its GDO0 on pin
+      6 (PB2). For KAT Pocket Remote's Dual RX, AM on one radio and FM on the
+      other, which had nothing to test it on but a Flipper with a module.
+    - The built-in radio's link is the machine's `subghz-link` now, not
+      `-global cc1101.link`: a global property is every cc1101's, and a
+      chardev takes one device.
+    - The official 1.5.1 and Unleashed said `Init failed`. Their driver makes
+      MISO (pin 3) an input with a pull-up, selects the chip and waits for
+      the pin to go low (CHIP_RDYn), and the header's pin had its pull alone.
+      The board holds pin 3 low while the module is selected.
+    - Doctor 006 still failed. Its driver reads VERSION (0xF1: a status
+      register, with the burst bit), then SRES, then every configuration
+      register one at a time, all under one chip select. The model took the
+      burst bit for a burst and answered VERSION, 0x14, for every byte after
+      it. The data sheet has the status registers single access only: the
+      burst bit picks them over the strobes of the same addresses, and the
+      next byte is a header again.
+    - Receiving. Unleashed's driver (the official one's) takes GDO0's edges
+      in an EXTI2 interrupt that reads TIM17's counter, which worked as it
+      was. Doctor's has EXTI line 2 trigger three DMAMUX request generators
+      (GPOL rising, EXTI on both edges): DMA copies TIM17's counter, then
+      GPIOB's input register three times, and clears EXTI's pending bit,
+      with the interrupt off. The generators were not modelled (the NFC
+      model made generator 0's request itself). Now EXTI tells the DMA of
+      each event on lines 0 to 15, after its pending bit, and the
+      generators make their requests. That each event is a pulse to the
+      DMAMUX, so that GPOL rising takes every selected edge, is what
+      Doctor's design counts on: a timestamp for every edge, told apart by
+      the pin's level read along. The NFC model's own request is gone; the
+      ISO15693 emulation's generator now asks at both edges of the chip's
+      signal, and writes TIM16, a register file here.
+    - Transmitting. Both drivers drive pin 6 from TIM17's update DMA: one
+      channel loads ARR from a ring, another writes the level to GPIOB's
+      BSRR. TIM17's update request (DMAMUX input 36) is new. The board gives
+      the module the pin's level at each update, at the update's own time,
+      and the module writes `devices/NAME/subghz-tx-ext/`.
+    - Checked. The official 1.5.1's `subghz rx 433920000 1` decodes
+      Princeton 0x95D5D4 through the module, and `subghz tx 95D5D4
+      433920000 400 3 1` writes a `.sub` of 1200/400 exactly there.
+      Unleashed 095 and Doctor 006 with KAT Pocket Remote 0.13 over the
+      emulated Bluetooth: both radios at once, either way round (AM on the
+      built-in radio and FM on the module, and the reverse), and each
+      stream decodes as desktop KAT reads the files (a Fiat V1 remote on
+      both, a Kia FSK remote on the FM one); transmissions through the
+      module (KeeLoq at 315 MHz, CAME Atomo, 2-FSK at 47.6 and 30 kHz
+      deviation) match KAT's plan to 16 µs.
+    - After it: the smoke test as after entry 202 (the official 1.5.1 28 of
+      28, Unleashed 095 27 and its skip, Doctor 006 17, its RFID and iButton
+      failures and NFC skips as before). On the official 1.5.1,
+      `nfc_emulate_check.py` 25 of 25, the SLIX2's ISO15693 emulation among
+      them, sampled through EXTI and the generator now; `gpio_check.py` 83,
+      `subghz_check.py` 12 and `snapshot_check.py` 65, all of theirs.
+      `spi_check.py` refused `cc1101` as one of the Flipper's own chips; that
+      one is `st25r3916` now, beside the module's two refusals (its chip
+      select on pin 6, two modules): 27 of 27.
+    - Doctor's `.sub` of a 2-FSK 47.6 kHz transmission has FIFOTHR 0x47 and
+      FREND1 0xB6, where the official one has 0x07 and 0x56: Doctor's own
+      preset table has them, not the model.
+
 ## Things that were right the first time (and why)
 
 - **The ST25R3916 frame model.** `nfc scanner` found the first virtual NTAG215 on the

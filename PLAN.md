@@ -717,9 +717,15 @@ TIM2 input capture (M4's IR receiver) is the same mechanism Sub-GHz async RX use
         `spi watch [PIN]`, a line for each run of frames under one chip select
         with the bytes out and in; `scripts/spi_check.py` 49 on the official
         1.5.1 (BRINGUP_LOG 163)
-  - ☐ More devices for the SPI bus: a radio module (the external CC1101 that
-        Momentum, Unleashed and RogueMaster have a setting for, an NRF24
-        board), a display
+  - ☑ A CC1101 module on the header (2026-12-08): `run --spi cc1101`, the
+        firmwares' external radio, its chip select on pin 4 and its GDO0 on
+        pin 6; it hears the same air and writes `subghz-tx-ext/`. With it:
+        TIM17's update DMA, the DMAMUX's request generators on EXTI lines,
+        MISO held low while it is selected, the CC1101's status registers
+        single access, the built-in radio's link as the machine's
+        `subghz-link`. The official 1.5.1's CLI, Unleashed 095 and Doctor 006
+        with both radios at once (BRINGUP_LOG 203)
+  - ☐ More devices for the SPI bus: an NRF24 board, a display
   - ☐ More on the SPI bus: an example app in C beside the script, and the
         check's app on the other firmwares, each with its own SDK
   - ☑ A PWM's edges in the pins' record (2026-11-15): written from the PWM's

@@ -496,7 +496,27 @@ static const MemoryRegionOps dma2_ops = {
     .valid.min_access_size = 1, .valid.max_access_size = 4,
 };
 
-/* ---- DMAMUX1: C0CR..C13CR, request generators unused by the firmware */
+/*
+ * ---- DMAMUX1: C0CR..C13CR, and the request generators RG0CR..RG3CR
+ *
+ * A generator makes GNBREQ + 1 requests (its outputs, DMAMUX inputs 1 to 4)
+ * at each edge of its trigger (SIG_ID) that GPOL asks for, while GE is set.
+ * The triggers modelled are EXTI lines 0-15 (wb55_dma_exti_event): each of
+ * the line's events is a pulse, so GPOL rising or falling takes one and
+ * both takes two.  So a line whose rise and fall are both selected in EXTI
+ * gives a generator on GPOL rising a request at each edge of the pin:
+ * doctor-firmware's external CC1101 counts on that, a timestamp for every
+ * edge of GDO0, telling them apart by the pin's level that it reads along
+ * (and the firmwares' ISO15693 emulation, lib/signal_reader, gets one at
+ * each edge of the NFC chip's signal; the timer that those requests write,
+ * TIM16, is a register file here, so their number changes nothing).  This
+ * is inferred from that design, which works on hardware, and not from the
+ * reference manual, which does not say.  The requests are served at
+ * once, so a generator never has one waiting when the next trigger comes:
+ * no overrun (RGSR stays 0).
+ */
+#define RGCR_GE     (1u << 16)
+#define RGCR_MASK   0x00FF011Fu         /* GNBREQ GPOL GE OIE SIG_ID */
 
 static uint64_t mux_read(void *opaque, hwaddr addr, unsigned size)
 {
@@ -505,7 +525,10 @@ static uint64_t mux_read(void *opaque, hwaddr addr, unsigned size)
     if (addr < 14 * 4) {
         return s->muxccr[addr / 4];
     }
-    return 0;
+    if (addr >= 0x100 && addr < 0x110) {
+        return s->rgcr[(addr - 0x100) / 4];
+    }
+    return 0;                           /* CSR, RGSR: no overrun */
 }
 
 static void mux_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
@@ -515,6 +538,25 @@ static void mux_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     if (addr < 14 * 4) {
         s->muxccr[addr / 4] = val & 0x1FFF3FF;
         dma_run(s);
+    } else if (addr >= 0x100 && addr < 0x110) {
+        s->rgcr[(addr - 0x100) / 4] = val & RGCR_MASK;
+    }
+}
+
+void wb55_dma_exti_event(WB55DmaState *s, int line)
+{
+    for (int g = 0; g < 4; g++) {
+        uint32_t cr = s->rgcr[g];
+        int pol = extract32(cr, 17, 2);
+        int n = (extract32(cr, 19, 5) + 1) * (pol == 3 ? 2 : 1);
+
+        if (!(cr & RGCR_GE) || !pol || extract32(cr, 0, 5) != line) {
+            continue;
+        }
+        for (int k = 0; k < n; k++) {
+            dma_request(s, WB55_DREQ_GENERATOR0 + g, 1);
+            dma_request(s, WB55_DREQ_GENERATOR0 + g, 0);
+        }
     }
 }
 
@@ -536,6 +578,7 @@ static void wb55_dma_reset_hold(Object *obj, ResetType type)
     }
     memset(s->isr, 0, sizeof(s->isr));
     memset(s->muxccr, 0, sizeof(s->muxccr));
+    memset(s->rgcr, 0, sizeof(s->rgcr));
     s->in_service = s->dirty = false;
     s->latched = 0;
     memset(s->served, 0, sizeof(s->served));
@@ -593,12 +636,36 @@ static const VMStateDescription vmstate_wb55_dma_channel = {
     }
 };
 
+/* the request generators, in a state that has one set (a subsection: the
+ * snapshots from before they were modelled still load) */
+static bool dma_rg_needed(void *opaque)
+{
+    WB55DmaState *s = opaque;
+
+    return s->rgcr[0] || s->rgcr[1] || s->rgcr[2] || s->rgcr[3];
+}
+
+static const VMStateDescription vmstate_wb55_dma_rg = {
+    .name = "stm32wb55-dma/request-generators",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = dma_rg_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(rgcr, WB55DmaState, 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 /* A saved state: with the request lines' levels, which nobody sends again */
 static const VMStateDescription vmstate_wb55_dma = {
     .name = "stm32wb55-dma",
     .version_id = 1,
     .minimum_version_id = 1,
     .post_load = dma_post_load,
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_wb55_dma_rg,
+        NULL
+    },
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(ch, WB55DmaState, 14, 0, vmstate_wb55_dma_channel,
                              WB55DmaChannel),

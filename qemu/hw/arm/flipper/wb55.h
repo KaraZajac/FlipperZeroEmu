@@ -71,8 +71,9 @@ enum {
     WB55_DREQ_I2C3_RX = 12, WB55_DREQ_I2C3_TX = 13,
     WB55_DREQ_USART1_RX = 14, WB55_DREQ_USART1_TX = 15,
     WB55_DREQ_LPUART1_RX = 16, WB55_DREQ_LPUART1_TX = 17,
-    WB55_DREQ_GENERATOR0 = 1,
+    WB55_DREQ_GENERATOR0 = 1,    /* ... GENERATOR3 = 4 */
     WB55_DREQ_TIM1_UP = 25, WB55_DREQ_TIM2_UP = 32, WB55_DREQ_TIM16_CH1 = 33,
+    WB55_DREQ_TIM17_UP = 36,
     WB55_DREQ_NUM = 41,
 };
 
@@ -466,6 +467,11 @@ struct WB55ExtiState {
     uint32_t c2imr[2], c2emr[2];
     uint64_t level;              /* current input level per line */
     qemu_irq out[WB55_EXTI_LINES];
+    /* SoC hook: an edge that a line is set for, while the line's interrupt
+     * or event is unmasked: the line's signal to the DMAMUX's request
+     * generators (wb55_dma_exti_event) */
+    void (*event)(void *opaque, int line);
+    void *event_opaque;
 };
 
 /* -------------------------------------------------------------- SYSCFG */
@@ -609,6 +615,7 @@ struct WB55DmaState {
     WB55DmaChannel ch[14];       /* DMA1 ch1..7 = 0..6, DMA2 ch1..7 = 7..13 */
     uint32_t isr[2];
     uint32_t muxccr[14];
+    uint32_t rgcr[4];            /* the DMAMUX's request generators */
     uint64_t req;                /* request line levels (bit = DMAMUX input) */
     uint16_t latched;            /* channels owed a beat by a request edge */
     uint64_t pulse;              /* requests that are events (timers), not levels */
@@ -626,6 +633,9 @@ struct WB55DmaState {
  * to do (enabled, count left)?  A timer waits for that before its next
  * update when the firmware re-arms normal-mode DMA from an ISR */
 bool wb55_dma_ready_for(WB55DmaState *s, int req);
+/* an edge of EXTI line `line` (0-15): the request generators that it
+ * triggers make their requests, at once */
+void wb55_dma_exti_event(WB55DmaState *s, int line);
 /* a circular channel on this request that an interrupt handler refills by
  * halves (its half-transfer or transfer-complete interrupt is enabled),
  * whose next beat is the first of a half: its number (0..13), or -1 */

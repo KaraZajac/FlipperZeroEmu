@@ -745,7 +745,17 @@ static uint32_t cc1101_transfer(SSIPeripheral *dev, uint32_t val)
     } else if (s->addr == 0x3F) {       /* FIFO: nothing in, everything lost */
         ret = s->read ? 0 : ret;
     } else if (s->addr >= 0x2F) {       /* status register (burst read) */
-        ret = cc1101_status_reg(s, s->addr);    /* 0x2F: no register */
+        /*
+         * The burst bit only picks the status registers over the strobes
+         * of the same addresses: "burst access is not available for status
+         * registers, they must be accessed one at a time" (CC1101 data
+         * sheet, 10.3).  So the next byte is a header again, with CSn still
+         * low: doctor-firmware's external-radio driver reads VERSION and
+         * goes on to SRES and the configuration registers under one chip
+         * select, where this read VERSION for every byte after it.
+         */
+        s->phase = 0;
+        return cc1101_status_reg(s, s->addr);   /* 0x2F: no register */
     } else {
         if (s->read) {
             ret = s->regs[s->addr];

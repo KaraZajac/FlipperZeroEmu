@@ -175,6 +175,9 @@ tries of three (open, see PLAN.md). The files, app and window checks were run on
 - Sub-GHz transmit: every transmission is saved to `devices/NAME/subghz-tx/` as a `.sub`
   RAW file. It has the exact timings, the tuned frequency, and the radio's live register
   set as a custom preset, so a real Flipper can replay it.
+- A second radio: `./flipperemu run --spi cc1101` puts a CC1101 module on the header,
+  where the firmwares' drivers for an external radio find it. It hears the same air, and
+  what it sends goes to `devices/NAME/subghz-tx-ext/`.
 - Real radios: `./flipperemu subghz --sdr rtl_tcp` makes an RTL-SDR (through `rtl_tcp`),
   a HackRF or an IQ recording the CC1101's antenna. The bridge follows the firmware's
   tuning, demodulates OOK or 2-FSK as the CC1101 would, and supplies the band's power,
@@ -544,7 +547,7 @@ picture of the save to the pixel and the tag, and goes on with Pause.
 | `run --i2c TYPE@ADDRESS[,NAME=VALUE]` | start with a device on the I2C bus of its header (pins 15 and 16): `--i2c tmp105@0x48,temperature=23.5`, `--i2c eeprom@0x50`; once for each device. `run --i2c help` lists the types |
 | `i2c` \| `i2c ADDRESS` \| `i2c ADDRESS NAME` \| `i2c ADDRESS NAME VALUE` | that bus: its devices with their values, and what the firmware called; one device; one value, bare; set a value while the firmware runs. `i2c --json`: the bus and its devices' values for a program |
 | `i2c record OUT.txt` \| `i2c record stop` \| `i2c watch [ADDRESS]` | every transfer on that bus, a line for each START with its time: the address called, the bytes written or read; into a text file, or printed as it happens |
-| `run --spi TYPE@PIN` | start with a device on the SPI bus of its header (pins 2, 3 and 5), PIN its chip select: `--spi flash` (a W25Q32, its chip select on pin 4), `--spi w25q80bl@PC3`; once for each device. `run --spi help` lists the types |
+| `run --spi TYPE@PIN` | start with a device on the SPI bus of its header (pins 2, 3 and 5), PIN its chip select: `--spi flash` (a W25Q32, its chip select on pin 4), `--spi w25q80bl@PC3`, `--spi cc1101` (a radio module, the firmwares' external radio); once for each device. `run --spi help` lists the types |
 | `spi` | that bus: its devices, which of them is selected, how many bytes the firmware clocked there and how many of them a device heard, and how the last was clocked. `spi --json`: the same for a program |
 | `spi record OUT.txt` \| `spi record stop` \| `spi watch [PIN]` | what the firmware clocks on that bus, a line for each run of frames under one chip select with its time: the chip select's pin, how it was clocked, the bytes out and in; into a text file, or as it happens (`watch 4`: what the device on pin 4 hears) |
 | `reset` | reboot it, as holding Left + Back does |
@@ -1375,6 +1378,41 @@ Custom_preset_data: 02 0D 03 07 08 32 0B 06 10 17 11 32 12 30 … 00 00 00 C0 00
 Protocol: RAW
 RAW_Data: 1170 -390 390 -1170 390 -1170 1170 -390 …
 ```
+
+#### A CC1101 module on the header
+
+The radio modules made for the Flipper are a CC1101 on its header, and the firmwares
+have a driver for one (`cc1101_ext`): the Sub-GHz app's radio setting, device 1 of the
+CLI's `subghz` commands, and apps that listen with both radios at once use it. `run
+--spi cc1101` puts one there, wired as those drivers have it: SPI1 on pins 2, 3 and 5,
+its chip select on pin 4 (A4), its GDO0 on pin 6 (B2).
+
+```sh
+./flipperemu run --spi cc1101                   # a module beside the built-in radio
+./flipperemu subghz princeton 0x95D5D4          # the air is one: both radios hear it
+./flipperemu status                             # a line for the module, too
+```
+
+- The firmware finds it at boot: `[SubGhzDeviceCc1101Ext] Init OK` in the log (`Init
+  failed` when there is none).
+- **What it hears** is what `./flipperemu subghz` puts on the air, as the built-in radio
+  does: while it listens within 500 kHz of the signal. On the CLI, `subghz rx 433920000
+  1` listens with it (device 1; 0 is the built-in radio).
+- **What it sends** goes to `devices/NAME/subghz-tx-ext/tx-NNNNN.sub`, with its own
+  registers as the preset. `subghz tx 95D5D4 433920000 400 3 1` on the CLI makes one.
+- **`status`** has a line for it under the built-in radio's (`the CC1101 module on the
+  header (chip select pin 4, GDO0 pin 6): idle; last sent: nothing yet`), and `status
+  --json` has it in `subghz_modules`.
+- **Tried** with the official 1.5.1 (the CLI, both ways), and with Unleashed 095 and
+  doctor-firmware 006 running KAT Pocket Remote, an app that listens with both radios
+  at once (AM on one, FM on the other) and sends through the module. Unleashed
+  receives with an interrupt on pin 6 that reads TIM17's counter. Doctor has that
+  line start DMA instead (the DMAMUX's request generators), which copies the counter
+  and the pin. Both send from TIM17's update DMA.
+
+Not there: a real radio (`subghz --sdr`) is the built-in CC1101's antenna only, and the
+module has no radio link of its own. One module. The amplifier and LED pins that some
+modules have are only pins: `gpio` shows what the firmware drives there.
 
 #### Real radios
 
@@ -3009,9 +3047,11 @@ chip select, speed or mode; the check's app, `scripts/spi_check_app/spi.c`, has 
   flashes, the parts that QEMU's model has by name (Winbond's W25Q and W25X,
   Macronix's MX25L, Micron's N25Q, and many more), each as large as the part.
   `flash` is short for `w25q32`, 4 MiB. Tried here are the W25Q32 and the W25Q80BL,
-  which the check has; the others are QEMU's model as it comes. The Flipper's own
-  SPI chips (its radios, its display, its card slot) are refused, and a display
-  that wants one more pin; so is a type that QEMU has not, with where the list is.
+  which the check has; the others are QEMU's model as it comes. And `cc1101`, a
+  radio module: see [A CC1101 module on the
+  header](#a-cc1101-module-on-the-header). The Flipper's other SPI chips (its NFC
+  chip, its display, its card slot) are refused, and a display that wants one more
+  pin; so is a type that QEMU has not, with where the list is.
 - **The chip select.** A device is selected while its pin is low: as an output of
   the firmware, or held low from outside (`gpio PC3 low`), as a chip select that is
   wired to GND. A pin that nothing drives selects nobody. `gpio` says beside such a
@@ -3057,6 +3097,8 @@ chip select, speed or mode; the check's app, `scripts/spi_check_app/spi.c`, has 
   device that pin's level for every bit. MISO's pin that is not the bus's reads 0.
   With nobody selected the firmware reads what holds MISO: what is held to pin 3
   from outside, or else the pin's pull (the firmware's handle pulls it down: 00).
+  A CC1101 module holds MISO low while it is selected (its CHIP_RDYn, which the
+  firmwares' driver waits for before a transfer) and lets go of it when it is not.
   The least significant bit first and frames of 16 bits reach the device as the
   wire has them.
 - **A flash's contents** are a file of the device, `devices/NAME/spi-4.bin` for the
@@ -3083,8 +3125,8 @@ chip select, speed or mode; the check's app, `scripts/spi_check_app/spi.c`, has 
 Not there:
 
 - A record of the transfers, as `i2c record` is one for the I2C bus.
-- Serial flashes are all there is. A radio module (a CC1101 or an NRF24 board for
-  the header) and a display are not among the types.
+- Serial flashes and a CC1101 module are all there is. An NRF24 board for the
+  header and a display are not among the types.
 - A transfer takes no time at any speed, and a device answers whatever the mode and
   the speed are, where a real flash wants mode 0 or 3. `spi` says how the last byte
   was clocked, for the eye.

@@ -1029,7 +1029,24 @@ def i2c_begin(dev, proc, specs):
 SPI_NAMES = {"flash": "w25q32"}
 # ... the SPI devices of QEMU that are not for the header: the Flipper's own,
 # and a display that wants one more pin, for data or command,
-SPI_NOT = ("st7567", "cc1101", "flipper-sd-slot", "st25r3916", "ssd0323")
+SPI_NOT = ("st7567", "flipper-sd-slot", "st25r3916", "ssd0323")
+# A CC1101 module on the header (`--spi cc1101`): its transmissions' folder
+# in the device's, as subghz-tx is the built-in radio's
+SUBGHZ_EXT_TX = "subghz-tx-ext"
+# ... and what such a device is, for `run --spi help`
+SPI_ABOUT = {"cc1101": "a CC1101 radio module, the firmwares' external radio "
+                       "(Sub-GHz device 1): its GDO0 on pin 6, so its chip "
+                       "select on another pin (4, the drivers'); it hears "
+                       "what `subghz` puts on the air, and what it sends "
+                       f"goes to devices/NAME/{SUBGHZ_EXT_TX}/"}
+
+
+def subghz_header_radios(m):
+    """The CC1101 modules on the header's SPI bus: [(the pin of its chip
+    select, its QOM path)]; the launcher's `--spi` names each spi-PIN"""
+    bus = read_spi(m)
+    return [(d["select"], f"/machine/peripheral/spi-{d['select']}")
+            for d in (bus or {}).get("devices", ()) if d["type"] == "cc1101"]
 # ... and the chip select of a device that names none: the pin of the
 # firmware's own handle for that bus (PA4)
 SPI_PIN = 4
@@ -1068,8 +1085,15 @@ def spi_help():
     for what, names in sorted(kinds.items()):
         print("Serial flashes, each as large as the part of that name; "
               "contents are kept:" if what == "Serial Flash" else f"{what}:")
-        print(textwrap.fill(", ".join(names), 78, initial_indent="  ",
-                            subsequent_indent="  "))
+        plain = [n for n in names if n not in SPI_ABOUT]
+        if plain:
+            print(textwrap.fill(", ".join(plain), 78, initial_indent="  ",
+                                subsequent_indent="  "))
+        for name in names:
+            if name in SPI_ABOUT:
+                print(textwrap.fill(f"{name}: {SPI_ABOUT[name]}", 78,
+                                    initial_indent="  ",
+                                    subsequent_indent="    "))
     return 0
 
 
@@ -1117,6 +1141,13 @@ def spi_known(specs):
     """Refuses a type that this build of QEMU has not for the header"""
     parsed = spi_parse(specs)
     types = [name for name, _ in spi_types()] if parsed else []
+    radios = [pin for kind, pin, _ in parsed if kind == "cc1101"]
+    if len(radios) > 1:
+        sys.exit(f"--spi cc1101: one module (the firmwares' drivers have one "
+                 f"external radio, its GDO0 on pin 6), not {len(radios)}")
+    if radios == [6]:
+        sys.exit("--spi cc1101@6: pin 6 is the module's GDO0, so its chip "
+                 f"select is another pin ({SPI_PIN}: the firmwares' drivers)")
     for kind, pin, _ in parsed:
         if kind in SPI_NOT:
             sys.exit(f"--spi {kind}@{pin}: {kind} is no device for the "
@@ -1186,6 +1217,9 @@ def spi_args(specs, dev=None):
             out += ["-drive", f"if=none,id={name}-rom,format=raw,"
                               f"file={kept[pin]}"]
             given = dict(given, drive=f"{name}-rom")
+        if kind == "cc1101" and dev and "tx-dir" not in given:
+            # a CC1101 module's transmissions beside the built-in radio's
+            given = dict(given, **{"tx-dir": str(dev.dir / SUBGHZ_EXT_TX)})
         out += ["-device", ",".join(
             [kind, "bus=spi-header", f"cs={pin}", f"id={name}"]
             + [f"{k}={v}" for k, v in given.items()])]
@@ -1235,6 +1269,10 @@ def qemu_cmd(dev: Device, args, window="gtk", gauge=None):
     audio = audio_args(args)
     if audio:
         machine += ",audiodev=snd0"
+    # the built-in CC1101's radio link, as a machine property rather than
+    # `-global cc1101.link`: a CC1101 module on the header (`--spi cc1101`)
+    # is a cc1101 too, and a chardev has one device
+    machine += ",subghz-link=subghz-link"
     cmd = [str(QEMU), "-M", machine, *usb, *audio,
            # every Sub-GHz transmission is saved as a .sub RAW file, every
            # infrared one as an .ir file, every 125 kHz emulation as a
@@ -1244,7 +1282,6 @@ def qemu_cmd(dev: Device, args, window="gtk", gauge=None):
            # a real radio (an SDR, through scripts/fe_sdr.py) can be the
            # CC1101's antenna: `./flipperemu subghz --sdr ...`
            "-chardev", f"socket,id=subghz-link,path={dev.subghz_sock},server=on,wait=off",
-           "-global", "cc1101.link=subghz-link",
            # and a card on the NFC link (a program, or a real reader's antenna)
            "-chardev", f"socket,id=nfc-link,path={dev.nfc_sock},server=on,wait=off",
            "-global", "st25r3916.link=nfc-link",
@@ -2926,6 +2963,10 @@ def device_status(dev):
         st["infrared"] = {"last_transmission": g("/machine/ir", "tx") or None}
         st["subghz"] = {"radio": g("/machine/subghz", "radio"),
                         "last_transmission": newest(dev.dir / "subghz-tx")}
+        st["subghz_modules"] = [
+            {"select": pin, "radio": g(path, "radio"),
+             "last_transmission": newest(dev.dir / SUBGHZ_EXT_TX)}
+            for pin, path in subghz_header_radios(m)]
         st["sound"] = {"muted": g("/machine/speaker", "mute")}
         st["gpio"] = read_header(m)
         st["serial"] = read_serial(m)
@@ -2983,8 +3024,15 @@ def cmd_status(args):
     onoff = lambda v: "on" if v else "off"
     last = lambda v: v or "nothing yet"
     nfc, rfid, ibtn, sd = st["nfc"], st["rfid"], st["ibutton"], st["sd"]
-    radio = dict(f.split("=", 1) for f in (st["subghz"]["radio"] or "").split()
-                 if "=" in f)
+    fields = lambda text: dict(f.split("=", 1) for f in (text or "").split()
+                               if "=" in f)
+    radio = fields(st["subghz"]["radio"])
+
+    def radio_text(r):
+        return r.get("state", "?") + (
+            f" at {int(r['freq']) / 1e6:.2f} MHz"
+            if r.get("state") in ("rx", "tx", "fstxon")
+            and r.get("freq", "").isdigit() else "")
     nfc_radio = {"field": "its field is on (reading)", "idle": "off",
                  "listen": "waits for a reader (as a card)"}
     rows = [
@@ -3005,11 +3053,12 @@ def cmd_status(args):
                     + (f", ROM now {ibtn['rom']}" if ibtn["rom"] else "")),
         ("", f"last emulation: {last(ibtn['last_read'])}"),
         ("infrared", f"last sent: {last(st['infrared']['last_transmission'])}"),
-        ("sub-ghz", f"the radio: {radio.get('state', '?')}"
-                    + (f" at {int(radio['freq']) / 1e6:.2f} MHz"
-                       if radio.get("state") in ("rx", "tx", "fstxon")
-                       and radio.get("freq", "").isdigit() else "")
+        ("sub-ghz", f"the radio: {radio_text(radio)}"
                     + f"; last sent: {last(st['subghz']['last_transmission'])}"),
+        *[("", f"the CC1101 module on the header (chip select pin "
+               f"{mod['select']}, GDO0 pin 6): {radio_text(fields(mod['radio']))}"
+               f"; last sent: {last(mod['last_transmission'])}")
+          for mod in st.get("subghz_modules") or ()],
         ("bluetooth", bluetooth_text(st["bluetooth"])),
         *([("sram2", sram2_text(st["sram2"]))] if st["sram2"] else []),
         *([("coverage", f"on: {st['coverage'].get('executed', 0):,} blocks of "
@@ -6600,11 +6649,17 @@ def cmd_subghz(args):
     air.write_text(f"@{freq}\n" + "\n".join(map(str, durs)) + "\n")
     m = Monitor(str(dev.monitor))
     err = m.cmd(f"qom-set /machine/subghz rx file:{air}")
+    # the air is one: a CC1101 module on the header hears it too, when it
+    # listens within 500 kHz of it
+    modules = [] if err else subghz_header_radios(m)
+    for _, path in modules:
+        err = err or m.cmd(f"qom-set {path} rx file:{air}")
     m.close()
     if err:
         sys.exit(f"subghz: {err}")
     print(f"[{dev.name}] on the air at {freq / 1e6:.3f} MHz: {label}, "
-          f"{len(durs)} levels, {sum(abs(d) for d in durs) / 1000:.0f} ms")
+          f"{len(durs)} levels, {sum(abs(d) for d in durs) / 1000:.0f} ms"
+          + (f" (and to the CC1101 module on the header)" if modules else ""))
     return 0
 
 

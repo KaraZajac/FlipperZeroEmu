@@ -171,6 +171,8 @@ static void soc_dma_count_read(void *opaque, int req)
 
     if (req == WB55_DREQ_TIM2_UP) {
         wb55_tim_sync(&s->tim2);
+    } else if (req == WB55_DREQ_TIM17_UP) {
+        wb55_tim_sync(&s->tim17);
     }
 }
 
@@ -200,6 +202,22 @@ bool wb55_soc_dma_handled(WB55SocState *s, int req)
 static bool soc_tim2_dma_ready(void *opaque)
 {
     return wb55_soc_dma_handled(opaque, WB55_DREQ_TIM2_UP);
+}
+
+/* TIM17's update DMA: the external CC1101's transmitter (an external
+ * radio's driver in the firmwares) feeds ARR from a ring that its DMA
+ * interrupt refills by halves, as furi_hal_subghz does TIM2's */
+static bool soc_tim17_dma_ready(void *opaque)
+{
+    return wb55_soc_dma_handled(opaque, WB55_DREQ_TIM17_UP);
+}
+
+/* an EXTI line's event, for the DMAMUX's request generators */
+static void soc_exti_event(void *opaque, int line)
+{
+    WB55SocState *s = opaque;
+
+    wb55_dma_exti_event(&s->dma, line);
 }
 
 /* TIM1's update DMA: is it re-armed for the next update? */
@@ -450,6 +468,8 @@ static void wb55_soc_realize(DeviceState *dev_soc, Error **errp)
 
     /* ---- EXTI with OR gates for the shared vectors */
     soc_map(SYS_BUS_DEVICE(&s->exti), 0x58000800, errp);
+    s->exti.event = soc_exti_event;     /* lines 0-15: DMAMUX triggers */
+    s->exti.event_opaque = s;
     static const int or_lines[3] = { 5, 6, 2 };
     static const int or_irq[3] = { WB55_IRQ_EXTI9_5, WB55_IRQ_EXTI15_10,
                                    WB55_IRQ_COMP };
@@ -648,9 +668,12 @@ static void wb55_soc_realize(DeviceState *dev_soc, Error **errp)
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, NVIC(WB55_IRQ_TIM2));
     qdev_connect_gpio_out_named(dev, "dma-up", 0, DREQ(WB55_DREQ_TIM2_UP));
     wb55_dma_set_pulse(&s->dma, WB55_DREQ_TIM2_UP);
-    /* (a request generator's and TIM16's compare: the board makes them
-     * for a firmware that samples the NFC chip's signal, see st25r3916.c) */
-    wb55_dma_set_pulse(&s->dma, WB55_DREQ_GENERATOR0);
+    /* (TIM16's compare: the board makes it for a firmware that samples the
+     * NFC chip's signal, see st25r3916.c; the request generators', from
+     * EXTI lines 0-15: wb55_dma_exti_event) */
+    for (int g = 0; g < 4; g++) {
+        wb55_dma_set_pulse(&s->dma, WB55_DREQ_GENERATOR0 + g);
+    }
     wb55_dma_set_pulse(&s->dma, WB55_DREQ_TIM16_CH1);
     s->tim2.dma_marker = soc_tim2_dma_marker;
     s->tim2.dma_marker_opaque = s;
@@ -662,13 +685,19 @@ static void wb55_soc_realize(DeviceState *dev_soc, Error **errp)
     dev = soc_regfile("tim16", 0x40014400, 0x400, WB55_RF_TIM);
     wb55_rcc_add_reset_hook(&s->rcc, WB55_RCC_APB2RSTR, 17, dev);
     s->tim16 = WB55_REGFILE(dev);
-    /* TIM17: NFC block-TX timer (one-pulse, update interrupt) */
+    /* TIM17: NFC block-TX timer (one-pulse, update interrupt); an external
+     * CC1101's capture clock and transmitter (update DMA to ARR and to
+     * GPIOB's BSRR) */
     dev = DEVICE(&s->tim17);
     qdev_prop_set_uint32(dev, "rcr-bits", 8);
     qdev_connect_clock_in(dev, "clk", hclk);
     soc_map(SYS_BUS_DEVICE(dev), 0x40014800, errp);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                        qdev_get_gpio_in(DEVICE(&s->tim17_or), 1));
+    qdev_connect_gpio_out_named(dev, "dma-up", 0, DREQ(WB55_DREQ_TIM17_UP));
+    wb55_dma_set_pulse(&s->dma, WB55_DREQ_TIM17_UP);
+    s->tim17.dma_ready = soc_tim17_dma_ready;
+    s->tim17.dma_ready_opaque = s;
     wb55_rcc_add_reset_hook(&s->rcc, WB55_RCC_APB2RSTR, 18, dev);
     dev = DEVICE(&s->adc);
     s->adc.vref = soc_adc_vref;

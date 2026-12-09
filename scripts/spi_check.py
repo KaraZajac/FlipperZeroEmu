@@ -9,13 +9,14 @@ chip select, and the launcher's `spi`.
 
 A `run --spi` that is said wrongly is refused in words before anything is
 done: a pin of the bus as a chip select, two devices on one pin, one of the
-Flipper's own chips, a type that QEMU has not; and `run --spi help` lists
-those it has.  Then a throwaway device starts with two serial flashes, a
-w25q32 with its chip select on pin 4 (where the firmware's own handle for the
-header has it) and a w25q80bl on pin 7: `spi` names them, `spi --json`,
-`gpio`, `status` and `status --json` have them, nobody is selected and
-nothing was clocked, and each flash's contents are a file of the device, as
-large as the part, every bit 1.
+Flipper's own chips, a type that QEMU has not, a CC1101 module with its chip
+select on pin 6 (its GDO0's) or two of them; and `run --spi help` lists
+those it has, the module among them.  Then a throwaway device starts with
+two serial flashes, a w25q32 with its chip select on pin 4 (where the
+firmware's own handle for the header has it) and a w25q80bl on pin 7: `spi`
+names them, `spi --json`, `gpio`, `status` and `status --json` have them,
+nobody is selected and nothing was clocked, and each flash's contents are a
+file of the device, as large as the part, every bit 1.
 
 Where the firmware's JS has an spi module (Momentum, Unleashed, RogueMaster;
 skipped otherwise), a script, examples/spi/flash.js, reads the flash's JEDEC
@@ -94,8 +95,11 @@ WRONG = (
     ("w25q32@A4,id=x", "'id' is not to be set", "a name of one's own choice"),
     ("w25q32@4,drive", "PROPERTY=VALUE, not 'drive'",
      "a property with no value"),
-    ("cc1101@4", "cc1101 is no device for the header here",
+    ("st25r3916@4", "st25r3916 is no device for the header here",
      "one of the Flipper's own chips"),
+    ("cc1101@6", "pin 6 is the module's GDO0",
+     "a CC1101 module with its chip select on its GDO0's pin"),
+    (("cc1101", "cc1101@7"), "one module", "two CC1101 modules"),
     ("w25q33@4", "QEMU has no SPI device 'w25q33' (`run --spi help` lists "
      "those it has", "a type that QEMU has not"),
     (("flash", "w25q80bl@PA4"), "w25q32 has its chip select on pin 4 "
@@ -206,14 +210,15 @@ def wrong_checks(name):
                        timeout=60, stdin=subprocess.DEVNULL)
     said = " ".join(r.stdout.split())
     check("`run --spi help`: the pins that may be a chip select, the serial "
-          "flashes there are, `flash` as a short name for one, none of the "
-          "Flipper's own chips, and no device made",
+          "flashes there are, `flash` as a short name for one, the CC1101 "
+          "module, none of the Flipper's other chips, and no device made",
           r.returncode == 0 and "4 (PA4), 6 (PB2), 7 (PC3), 10 (PA14), 12 "
           "(PA13), 15 (PC1) and 16 (PC0)" in said
           and "`flash` is w25q32 for short" in said
           and "Serial flashes, each as large as the part of that name" in said
           and re.search(r"\bw25q32,", said) and re.search(r"\bw25q80bl,", said)
-          and not re.search(r"cc1101|st25r3916|st7567|sd-slot", said)
+          and "cc1101: a CC1101 radio module" in said
+          and not re.search(r"st25r3916|st7567|sd-slot", said)
           and not (ROOT / "devices" / name).exists(),
           f"{r.returncode}\n{r.stdout}{r.stderr}")
 

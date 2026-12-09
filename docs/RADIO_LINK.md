@@ -12,10 +12,16 @@ such a link: the CC1101 (Sub-GHz), the ST25R3916 (NFC) and CPU2's BLE stack (Blu
 
 Each device has three Unix sockets, `devices/NAME/subghz.sock`, `devices/NAME/nfc.sock`
 and `devices/NAME/ble.sock`. QEMU listens on each and takes one client at a time. The
-launcher passes `-chardev socket,id=subghz-link,path=…,server=on,wait=off -global
-cc1101.link=subghz-link`, the same for `st25r3916`, and `-global
-stm32wb55-ipcc.ble-link=ble-link` for Bluetooth. Running QEMU by hand, give the device
-any chardev as `link` (`ble-link` for the IPCC).
+launcher passes `-chardev socket,id=subghz-link,path=…,server=on,wait=off` and gives it
+to the built-in CC1101 with the machine's `subghz-link` property (`-M
+flipper-zero,subghz-link=subghz-link`). The NFC chip's is `-global
+st25r3916.link=nfc-link`, and Bluetooth's `-global stm32wb55-ipcc.ble-link=ble-link`. Running QEMU by hand, give the device any chardev as `link` (`ble-link` for
+the IPCC). `-global cc1101.link=…` still works for a Flipper with its built-in radio
+alone, but a CC1101 module on the header (`-device cc1101,bus=spi-header,cs=4`, the
+launcher's `run --spi cc1101`) is a `cc1101` too, and a chardev takes one device: the
+machine's property gives the link to the built-in radio only. The module has no link.
+It hears what `./flipperemu subghz` plays, through its own `rx` property
+(`/machine/peripheral/spi-4`).
 
 ## Lines
 

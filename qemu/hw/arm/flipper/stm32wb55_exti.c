@@ -54,9 +54,21 @@ static void exti_set_line(void *opaque, int line, int level)
         s->level &= ~bit;
     }
     if ((configurable & bit) && old != !!level &&
-        ((s->imr[r] | s->c2imr[r]) & b)) {
-        if ((level && (s->rtsr[r] & b)) || (!level && (s->ftsr[r] & b))) {
+        ((level && (s->rtsr[r] & b)) || (!level && (s->ftsr[r] & b)))) {
+        if ((s->imr[r] | s->c2imr[r]) & b) {
             s->pr[r] |= b;
+        }
+        /*
+         * The line's signal to the DMAMUX: its request generators take
+         * EXTI lines 0-15 as triggers.  doctor-firmware's external CC1101
+         * has an edge of GDO0 (PB2, line 2) copy TIM17's counter and the
+         * pin's level by DMA, its interrupt off in the NVIC and the pending
+         * bit cleared by a third DMA channel.  After the pending bit, as on
+         * the chip, so that the DMA can clear it.
+         */
+        if (s->event && line < 16 &&
+            ((s->imr[r] | s->emr[r] | s->c2imr[r] | s->c2emr[r]) & b)) {
+            s->event(s->event_opaque, line);
         }
     }
     exti_update(s);

@@ -35,6 +35,10 @@ it; the file comments name that function. Register layouts come from RM0434 and 
    PA1 + TIM2 TI2  ←─ CC1101 GDO0 (async RX) ← /machine/subghz rx (the "air"),
                                                  or a real radio on its link (fe_sdr.py)
    TIM2 CH2 (DMA → ARR) ──→ CC1101 GDO0 (async TX) → devices/NAME/subghz-tx/*.sub
+   PB2 (pin 6) + EXTI2 ←─ a CC1101 module's GDO0 (`run --spi cc1101`, CS pin 4): RX by
+                           TIM17's count (an ISR, or DMAMUX request generators → DMA);
+                           TX by TIM17's update DMA (→ ARR, → GPIOB BSRR)
+                           → devices/NAME/subghz-tx-ext/*.sub
    USB ─── built-in host ── CDC ACM ⇄ chardev "usb" (pty/socket)  ·  HID → text on it
 ```
 
@@ -311,7 +315,15 @@ RX = RXDMAEN && RXNE.
 **DMA**: DMAMUX routes requests to DMA1/DMA2 channels. The engine moves one beat at a time
 and re-arbitrates after each (priority, then lower channel), so the SD card's DMA2 ch6 (RX)
 / ch7 (TX) pair interleaves byte by byte as on silicon, and transfer-complete interrupts
-fire per channel.
+fire per channel. The DMAMUX's four request generators (RG0CR..RG3CR) take EXTI lines 0
+to 15 as triggers: EXTI calls the DMA on each edge of a line that its RTSR/FTSR select
+and IMR or EMR lets out (`wb55_dma_exti_event`), after setting the pending bit, and a
+generator with GE set, that line as SIG_ID and a GPOL makes GNBREQ + 1 requests. Each
+EXTI event counts as a pulse, so GPOL rising takes one per selected edge, both edges
+included. doctor-firmware's external CC1101 needs exactly that: GPOL rising on a line
+with both edges selected, a timestamp for every edge of GDO0, told apart by the pin's
+level that the DMA reads along. The reference manual does not say which it is; that
+firmware's design does, and works on hardware.
 
 **I2C**: I2C v2 with NBYTES, AUTOEND, SOFTEND and RELOAD, repeated start, NACK →
 NACKF+STOPF, and the zero-byte presence probe. The firmware polls it. The two buses
@@ -1458,9 +1470,11 @@ start, takes the SPI bus off its pins and stays there until the emulation's end.
   end (0x04).
 - *The model has no such timer.* TIM16 stays the speaker's register file, and the
   DMA's two writes land in it. The chip model plays a reader's frame as the samples
-  (`st25_v_frame`, `st25_v_play`): it sets the pin, and asks the board for the two
-  DMA requests as the DMAMUX would make them (`v_request`: the generator's at a rise,
-  TIM16's for each sample). Eight samples at a time; the next eight after the 75.5 µs
+  (`st25_v_frame`, `st25_v_play`): it sets the pin, whose edges reach the request
+  generator through EXTI line 2 as on the chip (the firmware selects both edges, so
+  the generator asks at each, and its writes to TIM16 change nothing here), and asks
+  the board for TIM16's request for each sample (`v_request`). Eight samples at a
+  time; the next eight after the 75.5 µs
   that eight last, when the firmware's interrupt handler has taken the half
   (`wb55_soc_dma_handled`: the channel's interrupt is neither pending nor active in
   the NVIC) and the CPU sleeps again. The firmware's thread takes the bytes apart
@@ -1734,6 +1748,20 @@ ufbt is not run at all, and `update` sends the package without the stage (BRINGU
   from TIM2's output compare with exact timestamps. On leaving TX it writes a `.sub` RAW
   file (frequency and a custom preset from the live registers and PATABLE) to `tx-dir`,
   and keeps it as the `tx` property. A real radio can also be the antenna: see below.
+  The status registers (0x30–0x3D with the burst bit) are read one at a time, as the
+  data sheet has it: the byte after one is a header again, under the same chip select.
+- **A CC1101 module on the header** is the same model, on the bus `spi-header` (`-device
+  cc1101,bus=spi-header,cs=4`). The board wires it as the firmwares' external-radio
+  drivers expect: GDO0 drives pin 6 (PB2, EXTI line 2) as a pin held from outside does,
+  unless the firmware drives the pin or `gpio 6 …` holds it; while it is selected, SO
+  holds pin 3 low (CHIP_RDYn: the drivers make MISO an input with a pull-up and wait for
+  it). Receive: the same air, from the launcher's `subghz` (its `rx` property). Transmit:
+  the drivers drive pin 6 from TIM17's update DMA (one channel loads ARR, another writes
+  GPIOB's BSRR), and TIM17's `update_hook` gives the module the pin's level at each
+  update's own time. It writes to its own `tx-dir`, `devices/NAME/subghz-tx-ext/`. It
+  has no radio link: the built-in radio's is the machine's `subghz-link`, as `-global
+  cc1101.link` would give both radios the one chardev. TIM17's update request (DMAMUX
+  input 36) and the DMAMUX's request generators are there for it.
 - **ST25R3916**: register spaces A and B, IC identity 0x2A, IRQ status (clear on read) and
   mask registers driving the IRQ pin, oscillator-ready and VDD measurement.
 - **Speaker**: the piezo on PB8 is TIM16 CH1 in PWM mode. Every TIM16 write recomputes
