@@ -1414,6 +1414,11 @@ Not there: a real radio (`subghz --sdr`) is the built-in CC1101's antenna only, 
 module has no radio link of its own. One module. The amplifier and LED pins that some
 modules have are only pins: `gpio` shows what the firmware drives there.
 
+**An emulator that was built before this came (2026-12-08) wants `scripts/setup_qemu.sh
+--build`**, with or without a module: the launcher gives the built-in radio its link with
+the machine's `subghz-link` property now, and an older QEMU, which has no such property,
+stops at the start.
+
 #### Real radios
 
 A real SDR can be the emulated CC1101's antenna, so the firmware hears the real band:
