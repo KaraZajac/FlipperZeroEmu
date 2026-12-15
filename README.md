@@ -3774,6 +3774,10 @@ scripts/               setup_qemu.sh, fetch_firmware.py, make_sdcard.py, fe_moni
 devices/ firmware/ build/ third_party/    generated, git-ignored
 ```
 
+## Community
+
+Questions and ideas are welcome in this project's thread in [The Abyss](https://discord.gg/TGh8Ww2acj), my Discord server for cybersecurity, geopolitics, elections and privacy.
+
 ## Licence
 
 - FlipperEmu's own code (the machine and device models in `qemu/hw/arm/flipper/`,
