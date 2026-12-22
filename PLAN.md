@@ -1180,6 +1180,16 @@ TIM2 input capture (M4's IR receiver) is the same mechanism Sub-GHz async RX use
           the link is one), iButton and RFID pulses,
           the Sub-GHz decoders on Unleashed and RogueMaster (their CLI does not
           start the radio: through the app's Read), BLE's GATT writes
+- ☑ The device models with no firmware (2026-12-22): `scripts/model_check.py`, after a
+      review of all of `qemu/hw/arm/flipper` for bugs (Kara). Registers through
+      QEMU's qtest; the models' own source in small programs with the compiler's
+      memory checker, 60000 random frames for each kind of NFC card among them. 44
+      checks in some twenty seconds. The review's thirteen faults, two of them writes
+      outside of an array that an app could make, are fixed (BRINGUP_LOG 204)
+    - ☐ The same for the other ways in: the BLE stack's commands and the USB host's
+          descriptors (both CPU1's to write), the lines of the links (`nfc.sock`,
+          `ble.sock`, `subghz.sock`), USB/IP's requests
+    - ☐ A review like it of the launcher and `scripts/`
 - ☐ Upstream the twenty-five QEMU patches (0004: open-drain GPIO lines, 2026-11-08;
       0005: register reads without the big lock under TCG, 2026-11-10; 0006 to 0009: a
       chardev's log file, the UART's reception, a byte no receiver took, an EEPROM's

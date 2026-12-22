@@ -1107,7 +1107,9 @@ it, from `scripts/fe_ibutton.py` (a `.ibtn` file, or a new key).
 (`lib/one_wire/one_wire_host.c`): with interrupts off it drives PB14 low, busy-waits on
 DWT->CYCCNT, and samples the pin. The SoC overlays each GPIO port's registers with a
 region that passes every access through to QEMU's model and tells the board about IDR
-reads and about MODER/ODR/BSRR/BRR writes. So the slave follows the master's own drive,
+reads and about MODER/ODR/BSRR/BRR writes. (QEMU's model takes words alone, and the chip
+bytes and halves too: the region makes a word of them, the rest of the register as it
+is.) So the slave follows the master's own drive,
 not the pin level, which its own pulls would mask, with virtual times:
 - A long low is a reset. The slave answers with a presence pulse, and a standard-length
   reset also returns it to standard speed.
@@ -2455,7 +2457,10 @@ A damaged file. A value from a state that a model sizes memory with or indexes b
 checked before it is used, and a load with one out of its bounds fails: the lengths of
 a tag's frame, a key's memory and wave and the names, a card's kind and sizes, the
 frames' lengths in the NFC chip, the LED driver's program counters, the gauge's waiting
-bytes, an EEPROM's address counter and its size. A hold on a header pin has to be one
+bytes, an EEPROM's address counter and its size, the words of a block in the AES
+peripheral, the bytes in SPI's receive FIFO, the USB host's control transfer and what it
+read of the configuration, CPU2's keys and the values in its stack's database
+(`scripts/model_check.py` has these last ones). A hold on a header pin has to be one
 that the pin can have: a hold on a pin that takes none, a voltage above the supply's or
 a level that its voltage is not fails the load too. A value within its bounds is taken
 as it is: a state with odd values gives a machine that behaves oddly.

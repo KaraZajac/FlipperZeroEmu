@@ -6897,6 +6897,82 @@ big lock, entry 92).
       FREND1 0xB6, where the official one has 0x07 and 0x56: Doctor's own
       preset table has them, not the model.
 
+204. **The device models reviewed: thirteen faults, and a check of them with no firmware.**
+    - A review of all of `qemu/hw/arm/flipper` for bugs (Kara, 2026-12-22):
+      what the models do with what no firmware of today sends them, and with
+      a saved state that is not one of ours. The firmwares' own use had been
+      checked many times over; an app may do anything.
+    - Two writes outside of an array, both on the host's stack, both within
+      an app's reach. A frame to a MIFARE Classic card in a session was
+      deciphered into 32 bytes whatever its length was, and the chip sends
+      up to 512 (`mfc_crypto_frame()`). A T5577 whose cycle is longer than
+      its bit (FSK2's RF/10 at RF/8, the X-mode's rates down to RF/2)
+      carried an excess over from bit to bit that grew, and it is an index
+      (`t5_fsk()`). A cycle may take more than one bit now.
+    - MIFARE Classic's access conditions for a trailer were the data sheet's
+      table in the data sheet's order of rows (000, 010, 100, 110, 001,
+      ...), looked up by the number that the three bits make. A new card's
+      keys (001) were written, acknowledged and not kept. A data block's 100
+      (key A reads, key B writes) was refused to both keys.
+    - An NTAG's password was the factory's for ever: PWD_AUTH compared with
+      a copy that nothing set, neither a write to its page nor a file that
+      has it there (the firmware saves it once it knows it). Both do now,
+      and a read has zeros for PWD and PACK, as a tag's has.
+    - A snapshot with an NTAG 413 or 424 DNA held was saved and refused at
+      its load: the bound of the card's application was the last one but
+      one.
+    - A bonded central that asked to pair anew and was gone before CPU1 had
+      said that it may (`aci_gap_allow_rebond`) left the stack waiting for
+      that word: every `pair` and `encrypt` after it was refused until the
+      stack started again. It ends with the connection now.
+    - Of the stack's database, a deleted characteristic's or service's
+      record was used again and the room of its value was not: 4096 bytes,
+      and an app that adds and deletes a service runs out of them. The
+      values behind it move up now. (Whether ST's own stack closes such gaps
+      is not known: it is closed, and the firmwares start it anew after they
+      delete.) A characteristic that there is no room for leaves nothing
+      behind, where it left its declaration.
+    - A byte or two written to a GPIO port's register was a bus fault:
+      QEMU's model takes words, and only reads were made into them. An app
+      with a 16-bit store to ODR crashed the firmware here (the same with a
+      32-bit one did not); RM0434 has these registers written in either way.
+    - LPTIM's count of what it has looked at was 32 bits: after 2^32 ticks
+      (67 seconds at 64 MHz) a timer that runs on and on had its compare and
+      reload flags up at every look.
+    - The virtual reader's file of a tag that says neither its version nor
+      its signature had those of the tag read before it.
+    - A saved state's sizes and places were taken as they came in four
+      models: the words of a block in AES, the bytes in SPI's FIFO, the USB
+      host's control transfer and configuration, CPU2's keys. All of the
+      models' saved fields were gone through for it (some six hundred): the
+      others are checked, or masked where they are used. And a DESFire
+      file's settings of more than 59 bytes, which only a card file made by
+      hand has, went past the answer's end.
+    - `scripts/model_check.py`: the machine without a firmware by its
+      registers (QEMU's qtest), and the models' own source built into small
+      programs with the compiler's memory checker (clang's, or gcc's with
+      libasan): every one of the data sheet's access conditions, frames of
+      every length, every configuration of a T5577 (FSK at the basic rates
+      against its cycles worked out the long way), a service added and
+      deleted 3000 times, the states that a load has to refuse, 60000 random
+      frames for each of seventeen kinds of card. 44 checks in some twenty
+      seconds. Each of the thirteen was made to fail on the models as they
+      were: there, on the firmware, or in a program like these (the timer,
+      the reader's file).
+    - On the firmware: `ble_check.py` has the pairing that is dropped, and
+      `nfc_emulate_check.py` a MIFARE Ultralight after the NTAG215. On the
+      official 1.5.1: the smoke test, the NFC check 25, the emulation check
+      26, the BLE check 32, GPIO 112, snapshots 68 and the enclave check,
+      all of theirs. The NFC check on the dev build, Momentum, Unleashed and
+      RogueMaster: 27, 28, 30, 30; the emulation check: 27, 27, 30, 30; the
+      BLE check on Momentum 31. Other programs had the computer meanwhile (a
+      load of 25 to 50 on 16 threads): a step of the BLE check lost the
+      firmware's crash report and passed the next time, and three steps of
+      the RFID check ran out of the wall clock's 1.2 and 12 s, as the plan
+      has it, and passed with four times as long.
+    - Firmware bug FW-25 came with the MIFARE Ultralight: the firmware
+      answers for the page after a tag's last one.
+
 ## Things that were right the first time (and why)
 
 - **The ST25R3916 frame model.** `nfc scanner` found the first virtual NTAG215 on the

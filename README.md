@@ -1018,6 +1018,15 @@ After an upgrade of the system's Python (3.14 to 3.15, say), the build's meson s
 with "No module named 'mesonbuild'" and ninja cannot start: `scripts/setup_qemu.sh`,
 with `--build` too, sees that and configures again with the options of the first time.
 
+`scripts/model_check.py` checks the device models with no firmware at all, for what an
+app could do that no firmware of today does, and for a saved state that is damaged or
+made up: a GPIO port's registers a byte and two bytes wide, the low-power timer after
+2^32 ticks, MIFARE Classic's access conditions, an NTAG's password, 60000 random frames
+for each kind of NFC card, every configuration of a T5577, the Bluetooth stack's
+database. It builds the models' own source into small programs with the compiler's
+memory checker, which stops at every access outside of an array (44 checks, some twenty
+seconds; clang, or gcc with libasan).
+
 Every check has a time limit, about three times its longest run here (ten to twenty
 minutes for most, 40 for the window check and 45 for the update check). A check that hangs says so when it runs out: a FAIL, where
 each of its threads stands, then it stops the emulators it started (their folders are
@@ -1619,7 +1628,10 @@ shell on the CLI (`scanner`, `mfu info`, `dump`, `raw`). The reader gets the sam
 answers a real card gives. That covers anticollision and select over 4, 7 or 10-byte
 UIDs, and GET_VERSION, READ, FAST_READ, READ_SIG, the counters and tearing flags. It
 also covers PWD_AUTH with the tag's AUTH0/PROT, and writes. So a password-protected
-NTAG reads only as far as AUTH0, and a factory one unlocks with the default password.
+NTAG reads only as far as AUTH0, and a factory one unlocks with the default password. A
+file that has the password in its page (the Flipper saves it there once it knows it) is
+a tag with that password, and one that the firmware writes is the tag's from then on;
+the page itself reads as zeros, as it does on a tag.
 
 | | |
 |:-:|:-:|
@@ -1841,14 +1853,13 @@ and on, select, and the last step once more. On a busy computer the emulated CPU
 can be too late with an answer, and a real card never is.
 
 `scripts/nfc_emulate_check.py FIRMWARE` checks emulation from the reader's side: an
-NTAG215, a MIFARE Classic Mini, 1K and 4K whose every block and key comes back, a
-MIFARE Ultralight C and a FeliCa Lite-S with their keys and with wrong ones, an
-ISO14443-4A card, a Type 4 tag with an NDEF message of 910 bytes where the firmware
-emulates one, the record of the frames, an NXP SLIX2 (ISO15693), also from the NFC
-app through a snapshot, and a MIFARE Plus in security level 3 where the firmware
-emulates one: read with its keys, read without a sector's, and written to (25
-checks on the official 1.5.1, 26 on its dev build and Momentum, 29 on Unleashed and
-RogueMaster).
+NTAG215 and a MIFARE Ultralight, a MIFARE Classic Mini, 1K and 4K whose every block and
+key comes back, a MIFARE Ultralight C and a FeliCa Lite-S with their keys and with wrong
+ones, an ISO14443-4A card, a Type 4 tag with an NDEF message of 910 bytes where the
+firmware emulates one, the record of the frames, an NXP SLIX2 (ISO15693), also from the
+NFC app through a snapshot, and a MIFARE Plus in security level 3 where the firmware
+emulates one: read with its keys, read without a sector's, and written to (26 checks on
+the official 1.5.1, 27 on its dev build and Momentum, 30 on Unleashed and RogueMaster).
 
 A snapshot keeps an emulation that the NFC app runs. One that the NFC shell's
 `emulate` runs ends at the load: the command ends with its USB session, and the

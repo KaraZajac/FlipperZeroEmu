@@ -47,6 +47,7 @@ keeps its row, with the version that fixed it.
 | FW-22 | An emulated MIFARE Plus (security level 3) gives every block, and takes a write to it, in a session of any one of its keys | Unleashed unlshd-094, RogueMaster RM1024-1347 | an emulated card that guards nothing | no |
 | FW-23 | A thread flag that an interrupt sets while `furi_thread_flags_clear()` runs is lost; the NFC poller then waits for its chip for ever, and a read of a card never ends | official 1.5.1 (and today's `dev` of the official firmware, by the source); seen on Momentum, Unleashed and RogueMaster too (their NFC app's read of an Ultralight C) | freeze, rarely | no |
 | FW-24 | The forks' Mass Storage app tells a computer one block less in READ FORMAT CAPACITIES than its drive has, and decides PREVENT ALLOW MEDIUM REMOVAL by the command's control byte | Momentum mntm-012, Unleashed unlshd-094, RogueMaster RM1024-1347 (the app they ship) | wrong answer, harmless | no |
+| FW-25 | An emulated MIFARE Ultralight or NTAG21x answers a READ of the page after its last one (with its first pages again), and acknowledges a WRITE to it, where a tag refuses both | official 1.5.1 | wrong answer, harmless | no |
 
 ## Crashes and freezes
 
@@ -557,6 +558,21 @@ keeps its row, with the version that fixed it.
 - **Seen on:** Momentum mntm-012, Unleashed unlshd-094 and RogueMaster RM1024-1347,
   the commands sent with `scripts/fe_msc.py`'s `Drive.command()`.
 - **Log:** entry 195.
+
+### FW-25: an emulated Ultralight has a page too many
+
+- **See it:** emulate a MIFARE Ultralight (16 pages) and read it with
+  `./flipperemu nfc --reader ntag`: a tag of that kind does not say its size, so the
+  reader reads on until the tag refuses. It gets 20 pages, the last four of them
+  pages 0 to 3 once more.
+- **Why:** `lib/nfc/protocols/mf_ultralight/mf_ultralight_listener.c`: the READ and the
+  WRITE handler refuse a page when `pages_total < start_page`, and the last page is
+  `pages_total - 1`. The read then takes the page modulo the number of pages, page 0;
+  the write goes to the firmware's array behind the tag's pages, which has room for 510.
+- **Harm:** little. A reader that finds a tag's size by where it stops answering takes
+  it for one of 20 pages; a write there is acknowledged and lost. FAST_READ is right.
+- **Seen on:** the official 1.5.1 (the read; the write by the source).
+- **Log:** entry 204.
 
 ## Seen once, not explained
 
