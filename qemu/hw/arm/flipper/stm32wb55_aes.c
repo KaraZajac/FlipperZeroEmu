@@ -658,6 +658,9 @@ static int wb55_aes_post_load(void *opaque, int version_id)
 {
     WB55AesState *s = opaque;
 
+    if (s->nin >= ARRAY_SIZE(s->din) || s->nout > ARRAY_SIZE(s->dout)) {
+        return -EINVAL;
+    }
     s->answer = NULL;
     s->answer_due = s->has_answer;
     return 0;

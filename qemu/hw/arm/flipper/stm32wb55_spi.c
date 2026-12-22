@@ -203,10 +203,18 @@ static void wb55_spi_init(Object *obj)
     s->bus = ssi_create_bus(DEVICE(obj), "ssi");
 }
 
+static int wb55_spi_post_load(void *opaque, int version_id)
+{
+    WB55SpiState *s = opaque;
+
+    return s->rxcount < 0 || s->rxcount > (int)sizeof(s->rxfifo) ? -EINVAL : 0;
+}
+
 static const VMStateDescription vmstate_wb55_spi = {
     .name = "stm32wb55-spi",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = wb55_spi_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(cr1, WB55SpiState),
         VMSTATE_UINT32(cr2, WB55SpiState),

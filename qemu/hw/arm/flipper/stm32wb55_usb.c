@@ -2259,11 +2259,33 @@ static const Property usb_props[] = {
  *  - a PC that had the device over USB/IP: the device is the built-in
  *    host's again, with a new reset, as when that PC lets it go.
  */
+/* what the host's side indexes with and copies by: within what it has */
+static bool usb_state_ok(const WB55UsbState *s)
+{
+    const WB55UsbCtl *c = &s->ctl;
+
+    return c->len <= sizeof(c->buf) && c->done <= c->len &&
+           c->stage <= CTL_STATUS_OUT &&
+           s->hstate >= H_DETACHED && s->hstate <= H_FAILED &&
+           s->enum_step >= E_DEV8 && s->enum_step <= E_DONE &&
+           s->ep0_mps <= 64 && s->port[0].cdc_out_mps <= 64 &&
+           s->port[1].cdc_out_mps <= 64 &&
+           s->cfg_len <= sizeof(s->cfg_desc) &&
+           s->nif <= ARRAY_SIZE(s->if_class);
+}
+
 static int usb_post_load(void *opaque, int version_id)
 {
     WB55UsbState *s = opaque;
     int64_t now = now_ns();
 
+    if (!usb_state_ok(s)) {
+        return -EINVAL;
+    }
+    for (int i = 0; i < ARRAY_SIZE(s->strings); i++) {
+        s->strings[i][sizeof(s->strings[i]) - 1] = 0;
+    }
+    s->functions[sizeof(s->functions) - 1] = 0;
     for (int i = 0; i < 2; i++) {
         fifo8_reset(&s->port[i].to_dev);
         fifo8_reset(&s->port[i].to_chr);

@@ -1002,6 +1002,18 @@ static int wb55_ipcc_post_load(void *opaque, int version_id)
 {
     WB55IpccState *s = opaque;
 
+    for (int i = 0; i < WB55_FUS_KEYS; i++) {
+        const WB55FusKey *k = &s->key[i];
+
+        if (k->type > WB55_FUS_KEY_ENCRYPTED ||
+            (k->type != WB55_FUS_KEY_NONE && k->len != 16 && k->len != 32)) {
+            return -EINVAL;
+        }
+    }
+    if (s->key_loaded >= WB55_FUS_KEYS) {
+        return -EINVAL;
+    }
+    s->c2_fault_why[sizeof(s->c2_fault_why) - 1] = 0;
     if (!s->loaded) {
         s->loaded = qemu_add_vm_change_state_handler(wb55_ipcc_loaded, s);
     }
