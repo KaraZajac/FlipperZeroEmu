@@ -1797,6 +1797,9 @@ static void st25_set_reader(Object *obj, const char *value, Error **errp)
     s->rd_ans_bits = -1;
     s->rd_uid_len = 0;
     s->rd_has_version = s->rd_has_sig = s->rd_has_cnt = false;
+    memset(s->rd_version, 0, sizeof(s->rd_version));    /* (a file has zeros */
+    memset(s->rd_sig, 0, sizeof(s->rd_sig));            /* for what a card */
+    memset(s->rd_cnt, 0, sizeof(s->rd_cnt));            /* does not say) */
     s->rd_pages = s->rd_pages_read = 0;
     s->rd_tries = s->rd_sent = 0;
     timer_mod(s->rd_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1 * SCALE_MS);

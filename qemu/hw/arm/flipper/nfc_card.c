@@ -99,7 +99,8 @@ enum { ST_OFF, ST_IDLE, ST_READY, ST_ACTIVE, ST_HALT };
 enum { KIND_T2 = 1, KIND_MFC, KIND_ISO4, KIND_FELICA, KIND_V, KIND_B,
        KIND_ST25TB };
 enum { MFC_NONE, MFC_AUTH, MFC_ON };    /* Crypto1 session */
-enum { APP_NONE, APP_DESFIRE, APP_MFPLUS, APP_7816, APP_NTAG4 };  /* on ISO14443-4 */
+enum { APP_NONE, APP_DESFIRE, APP_MFPLUS, APP_7816, APP_NTAG4,  /* on ISO14443-4 */
+       APP_KINDS };
 /* what a DESFire ADDITIONAL FRAME goes on with */
 enum { DF_NONE, DF_VERSION_2, DF_VERSION_3, DF_DATA };
 
@@ -414,6 +415,15 @@ static bool t2_writable(NfcCard *c, int page)
            (cfg < 0 || c->authed || page < c->mem[cfg * 4 + 3]);
 }
 
+/* The last two pages of a tag with a password are the password and what the
+ * tag answers to it (PWD, PACK): written like any other, and read as zeros. */
+static bool t2_secret(NfcCard *c, int page)
+{
+    int cfg = t2_cfg(c);
+
+    return cfg >= 0 && (page == cfg + 2 || page == cfg + 3);
+}
+
 static void t2_write(NfcCard *c, int page, const uint8_t *d)
 {
     uint8_t *p = &c->mem[page * 4];
@@ -427,6 +437,13 @@ static void t2_write(NfcCard *c, int page, const uint8_t *d)
         }
     } else {
         memcpy(p, d, 4);
+    }
+    if (t2_secret(c, page)) {           /* the next PWD_AUTH goes by it */
+        if (page == t2_cfg(c) + 2) {
+            memcpy(c->pwd, d, 4);
+        } else {
+            memcpy(c->pack, d, 2);
+        }
     }
 }
 
@@ -495,7 +512,8 @@ static int t2_command(NfcCard *c, const uint8_t *f, int n, uint8_t *out)
         for (int i = 0; i < 16; i++) {
             int page = (f[1] + i / 4) % pages;
 
-            buf[i] = t2_readable(c, page) ? c->mem[page * 4 + i % 4] : 0;
+            buf[i] = t2_readable(c, page) && !t2_secret(c, page)
+                     ? c->mem[page * 4 + i % 4] : 0;
         }
         return ans(out, buf, 16, true);
     case 0x3A:                          /* FAST_READ start..end */
@@ -506,7 +524,11 @@ static int t2_command(NfcCard *c, const uint8_t *f, int n, uint8_t *out)
             if (!t2_readable(c, p)) {
                 return ans4(out, 0x0);
             }
-            memcpy(&buf[(p - f[1]) * 4], &c->mem[p * 4], 4);
+            if (t2_secret(c, p)) {
+                memset(&buf[(p - f[1]) * 4], 0, 4);
+            } else {
+                memcpy(&buf[(p - f[1]) * 4], &c->mem[p * 4], 4);
+            }
         }
         return ans(out, buf, (f[2] - f[1] + 1) * 4, true);
     case 0xA2:                          /* WRITE */
@@ -688,7 +710,17 @@ static int mfc_access(NfcCard *c, int block)
            ((t[8] >> (4 + group)) & 1);
 }
 
-/* MF1S50 access tables: may the session's key read / write this block? */
+/*
+ * What a sector's keys may do, by its access conditions (MF1S50's data sheet,
+ * tables 7 and 8).  The tables here go by mfc_access()'s number, 000 001 010
+ * 011 100 101 110 111; the data sheet's rows are in another order.  1: with
+ * key A, 2: with key B, 3: with either, 0: never.
+ */
+static const uint8_t mfc_data_w[8] = { 3, 0, 0, 2, 2, 0, 2, 0 };
+static const uint8_t mfc_keys_w[8] = { 1, 1, 0, 2, 2, 0, 0, 0 };    /* A and B */
+static const uint8_t mfc_bits_w[8] = { 0, 1, 0, 2, 0, 2, 0, 0 };
+
+/* may the session's key read / write this block? */
 static bool mfc_may_read(NfcCard *c, int block)
 {
     int acc = mfc_access(c, block);
@@ -701,13 +733,12 @@ static bool mfc_may_read(NfcCard *c, int block)
 
 static bool mfc_may_write(NfcCard *c, int block)
 {
-    static const int8_t data_w[8] = { 3, 0, 0, 2, 0, 0, 2, 0 }; /* 1 A, 2 B, 3 A|B */
     int acc = mfc_access(c, block);
 
     if (block == mfc_trailer(mfc_sector(block))) {
         return true;                    /* field by field in mfc_write() */
     }
-    return (data_w[acc] & (c->key_b ? 2 : 1)) != 0;
+    return (mfc_data_w[acc] & (c->key_b ? 2 : 1)) != 0;
 }
 
 /* a block as the session reads it: a trailer's keys come back masked */
@@ -732,16 +763,14 @@ static void mfc_write(NfcCard *c, int block, const uint8_t *d)
         memcpy(t, d, 16);
         return;
     }
-    /* trailer: which parts this key may write (MF1S50 table) */
-    static const int8_t key_w[8] = { 1, 0, 2, 0, 1, 2, 0, 0 };  /* key A and B */
-    static const int8_t acc_w[8] = { 0, 0, 0, 0, 1, 2, 2, 0 };  /* access bits */
+    /* the trailer: the parts of it that this key may write */
     int acc = mfc_access(c, block), me = c->key_b ? 2 : 1;
 
-    if (key_w[acc] & me) {
+    if (mfc_keys_w[acc] & me) {
         memcpy(t, d, 6);
         memcpy(t + 10, d + 10, 6);
     }
-    if (acc_w[acc] & me) {
+    if (mfc_bits_w[acc] & me) {
         memcpy(t + 6, d + 6, 4);
     }
 }
@@ -800,9 +829,11 @@ static int mfc_nak(NfcCard *c, uint8_t code, uint8_t *out)
 }
 
 /* decrypt a reader frame (9 bits a byte) from air bit `start`; feed the
- * plaintext back into the LFSR while it is the reader nonce */
+ * plaintext back into the LFSR while it is the reader nonce.  -> its bytes:
+ * all of them take their keystream, and the first `room` are kept in d (a
+ * frame may be as long as the reader's chip can send) */
 static int mfc_decrypt(NfcCard *c, const uint8_t *air, int start, int nbits,
-                       uint8_t *d, bool feed)
+                       uint8_t *d, int room, bool feed)
 {
     int n = nbits / 9;
 
@@ -816,7 +847,9 @@ static int mfc_decrypt(NfcCard *c, const uint8_t *air, int start, int nbits,
             c1_clock(&c->lfsr, feed ? bit : 0);
             v |= bit << b;
         }
-        d[i] = v;
+        if (i < room) {
+            d[i] = v;
+        }
     }
     return n;
 }
@@ -874,8 +907,8 @@ static int mfc_crypto_frame(NfcCard *c, const uint8_t *air, int nbits, uint8_t *
             card_reset(c, ST_IDLE);
             return 0;
         }
-        mfc_decrypt(c, air, 0, 36, d, true);        /* nR, fed back */
-        mfc_decrypt(c, air, 36, 36, d + 4, false);  /* aR */
+        mfc_decrypt(c, air, 0, 36, d, 4, true);         /* nR, fed back */
+        mfc_decrypt(c, air, 36, 36, d + 4, 4, false);   /* aR */
         ar = le32_of(d + 4);
         if (ar != prng_next(nt, 64)) {
             card_reset(c, ST_IDLE);     /* wrong key: the card goes quiet */
@@ -892,16 +925,16 @@ static int mfc_crypto_frame(NfcCard *c, const uint8_t *air, int nbits, uint8_t *
         int block = c->write_block;
 
         c->write_block = -1;
-        n = mfc_decrypt(c, air, 0, nbits, d, false);
+        n = mfc_decrypt(c, air, 0, nbits, d, sizeof(d), false);
         if (n != 18 || nfc_crc_a(d, 18) != 0) {
             return mfc_nak(c, 0x5, out);
         }
         mfc_write(c, block, d);
         return mfc_ans4(c, 0xA, out);
     }
-    n = mfc_decrypt(c, air, 0, nbits, d, false);
-    if (n < 2 || nfc_crc_a(d, n) != 0) {
-        return mfc_nak(c, 0x5, out);    /* NAK: parity/CRC error */
+    n = mfc_decrypt(c, air, 0, nbits, d, sizeof(d), false);
+    if (n < 2 || n > (int)sizeof(d) || nfc_crc_a(d, n) != 0) {
+        return mfc_nak(c, 0x5, out);    /* NAK: parity/CRC error, no command */
     }
     switch (d[0]) {
     case 0x30:                          /* READ */
@@ -1104,7 +1137,8 @@ static int df_command(NfcCard *c, const uint8_t *in, int n, uint8_t *out)
         } else if (more == DF_VERSION_3) {
             len = 28;
             rec_next(c, &at, REC_VERSION, &len);
-            memcpy(d, &c->app[c->df_at], dn = len - 14);
+            dn = MIN(len == 29 ? 15 : 14, c->app_len - c->df_at);
+            memcpy(d, &c->app[c->df_at], dn);
         } else if (more == DF_DATA) {
             dn = df_frame(c, d, &st);
         } else {
@@ -1177,7 +1211,7 @@ static int df_command(NfcCard *c, const uint8_t *in, int n, uint8_t *out)
             st = pn < 1 ? 0x7E : 0xF0;
             break;
         }
-        dn = MIN(c->app[here + 4], len - 5);
+        dn = MIN(MIN(c->app[here + 4], len - 5), DF_FRAME);
         memcpy(d, &c->app[here + 5], dn);
         break;
     case 0xBD:                          /* ReadData */
@@ -2968,6 +3002,7 @@ NfcCard *nfc_card_new(const char *desc, Error **errp)
 {
     g_autofree NfcCard *c = g_new0(NfcCard, 1);
     g_auto(GStrv) lines = g_strsplit(desc, "\n", -1);
+    bool has_pwd = false, has_pack = false;
 
     c->sak = 0;
     memset(c->pwd, 0xFF, 4);
@@ -3110,8 +3145,10 @@ NfcCard *nfc_card_new(const char *desc, Error **errp)
             n = parse_hex(val, &c->tearing[line[7] - '0'], 1);
         } else if (!strcmp(line, "pwd")) {
             n = parse_hex(val, c->pwd, 4) == 4 ? 4 : -1;
+            has_pwd = true;
         } else if (!strcmp(line, "pack")) {
             n = parse_hex(val, c->pack, 2) == 2 ? 2 : -1;
+            has_pack = true;
         } else if (!strcmp(line, "mem")) {
             n = parse_hex(val, &c->mem[c->mem_len], MEM_MAX - c->mem_len);
             if (n > 0) {
@@ -3196,6 +3233,19 @@ NfcCard *nfc_card_new(const char *desc, Error **errp)
     if (c->kind == KIND_T2 || c->kind == KIND_MFC) {
         c->mem_len &= ~3;
     }
+    if (c->kind == KIND_T2 && t2_cfg(c) >= 0) {
+        /* A file has the tag's password and its answer in their pages when
+         * whoever read the tag knew them, and zeros there when not: then
+         * the tag has the factory's (FF FF FF FF, 00 00) */
+        const uint8_t *p = &c->mem[(t2_cfg(c) + 2) * 4];
+
+        if (!has_pwd && (p[0] | p[1] | p[2] | p[3])) {
+            memcpy(c->pwd, p, 4);
+        }
+        if (!has_pack && (p[4] | p[5])) {
+            memcpy(c->pack, p + 4, 2);
+        }
+    }
     card_reset(c, ST_OFF);
     return g_steal_pointer(&c);
 }
@@ -3244,7 +3294,7 @@ static int card_post_load(void *opaque, int version_id)
         c->mfc < MFC_NONE || c->mfc > MFC_ON ||
         c->ats_len < 0 || c->ats_len > sizeof(c->ats) ||
         c->dep_in_len < 0 || c->dep_in_len > sizeof(c->dep_in) ||
-        c->app_kind < APP_NONE || c->app_kind > APP_7816 ||
+        c->app_kind < APP_NONE || c->app_kind >= APP_KINDS ||
         c->iso_df < -1 || c->iso_df > c->app_len ||
         c->iso_ef < -1 || c->iso_ef > c->app_len ||
         c->app_len < 0 || c->app_len > APP_MAX ||

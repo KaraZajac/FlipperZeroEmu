@@ -8,7 +8,8 @@
 Boots a throwaway device.  A card's file is put on its SD card and emulated
 by the firmware (`emulate -f` in its NFC shell); a reader then reads the
 Flipper, and what it read has to be the card's file again.
-An NTAG215 by the machine's own reader (`./flipperemu nfc --reader ntag`).
+An NTAG215 by the machine's own reader (`./flipperemu nfc --reader ntag`), and
+after it a MIFARE Ultralight, whose file has nothing of the NTAG215's.
 MIFARE Classic Mini, 1K and 4K by a reader that is a program on the NFC link
 and has the card's keys (`nfc --reader classic CARD.nfc`): the firmware sends
 those answers itself, edge by edge, in the chip's transparent mode, with
@@ -684,6 +685,22 @@ def ntag(b, work):
               "own reader: its 135 pages",
               emu.on and code == 0 and len(want) == 135 and got == want,
               f"{emu.said[-200:]}\n{text[-600:]}")
+
+    # a MIFARE Ultralight has neither a version nor a signature to give: its
+    # file has zeros there, and not what the tag before it said.  (The
+    # firmware answers for four pages more than it has: FW-25)
+    mem = uid[:3] + b"\x9f" + uid[3:] + bytes([0x04, 0x48, 0, 0, 0, 0, 0, 0])
+    mem += bytes(range(0x50, 0x50 + 64 - len(mem)))
+    card = fe_nfc.nfc_file(f"type t2\nuid {uid.hex(' ')}\natqa 44 00\nsak 00\n"
+                           f"mem {mem.hex(' ')}\n")
+    with Emulated(b, work, "ultralight", card) as emu:
+        code, text = b.fe("nfc", "--reader", "ntag")
+        differ = same(card, text) if code == 0 else [text[-600:]]
+        check("a MIFARE Ultralight read after it: its 16 pages, and nothing of "
+              "the NTAG215's version in its file",
+              emu.on and code == 0 and not {"Signature", "Mifare version"}
+              & set(differ) and not {f"Page {i}" for i in range(16)}
+              & set(differ), f"{emu.said[-200:]}\n{differ}")
 
 
 def nothing(b, work):
