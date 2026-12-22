@@ -532,7 +532,7 @@ struct WB55LptimState {
     uint32_t isr, ier, cfgr, cr, cmp, arr, or_;
     bool running, oneshot;
     int64_t start_ns;            /* counter == 0 at this time */
-    uint32_t stopped_cnt;
+    uint64_t stopped_cnt;        /* ticks since then, up to the last look */
     /* the SoC's: the timer's clock in Hz, as RCC_CCIPR picks it (none: LSE) */
     uint32_t (*clock_hz)(void *opaque);
     void *clock_opaque;

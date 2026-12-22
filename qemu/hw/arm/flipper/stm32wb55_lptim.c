@@ -339,8 +339,8 @@ static void wb55_lptim_init(Object *obj)
 
 static const VMStateDescription vmstate_wb55_lptim = {
     .name = "stm32wb55-lptim",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,                    /* (2: stopped_cnt of 64 bits) */
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER_PTR(timer, WB55LptimState),
         VMSTATE_UINT32(isr, WB55LptimState),
@@ -353,7 +353,7 @@ static const VMStateDescription vmstate_wb55_lptim = {
         VMSTATE_BOOL(running, WB55LptimState),
         VMSTATE_BOOL(oneshot, WB55LptimState),
         VMSTATE_INT64(start_ns, WB55LptimState),
-        VMSTATE_UINT32(stopped_cnt, WB55LptimState),
+        VMSTATE_UINT64(stopped_cnt, WB55LptimState),
         VMSTATE_END_OF_LIST()
     }
 };
