@@ -27,7 +27,8 @@ The pairing bonded: the stack keeps the bond and the firmware saves it to
 /int/.bt.keys; the central comes back with it, encrypted with no PIN, its
 CCCDs as it left them.  A reboot keeps Bluetooth on (the firmware has the
 stack start again) and the bond.  A central that has lost its side of the
-bond pairs anew (bond lost, rebond).  Settings > Bluetooth > Unpair All
+bond pairs anew (bond lost, rebond); one that asks for it and disconnects at
+once comes back with its bond.  Settings > Bluetooth > Unpair All
 Devices forgets it: the central's encryption fails, and the Flipper ends
 the connection.
 
@@ -422,6 +423,25 @@ def rebond(b):
           f"{paired} {reason} {s.get('bonds')}")
 
 
+def rebond_dropped(b):
+    """... and one that asks for that and is gone before CPU1 has answered"""
+    with fe_ble.Central(b.dir / "ble.sock", timeout=15) as c:
+        c.connect()
+        c.say("pair\ndisconnect")       # (both in one go)
+        ended = c.wait_disconnected(10)
+        time.sleep(1)                   # (CPU1's answer comes, too late)
+        c.connect()
+        try:
+            words = encrypts(c)
+        except fe_ble.LinkError as e:
+            words = {"error": str(e)}
+        c.disconnect()
+    check("a bonded central that asks to pair anew and disconnects before the "
+          "firmware has let it: its next connection is encrypted with the "
+          "bond, as any other", ended == ("central", 0x13)
+          and words.get("bonded") == "1", f"{ended} {words}")
+
+
 def unpair(b):
     """Settings > Bluetooth > Unpair All Devices, and the central's bond"""
     fe(b, "app", "Bluetooth")
@@ -525,6 +545,7 @@ def main():
         if s:
             bond_rebooted(b)
             rebond(b)
+            rebond_dropped(b)
             unpair(b)
 
         # saved with a central connected, which stays until the run ends:

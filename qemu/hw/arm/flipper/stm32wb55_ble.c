@@ -410,6 +410,33 @@ static WB55BleAttr *attr_new(WB55BleState *b, uint16_t handle,
     return a;
 }
 
+/* A record is free again, and so is the room of its value: the values behind
+ * it move up to where it was */
+static void attr_free(WB55BleState *b, WB55BleAttr *a)
+{
+    int at = a->at, end = at + a->max_len;
+
+    memmove(&b->values[at], &b->values[end], b->values_used - end);
+    b->values_used -= a->max_len;
+    for (int i = 0; i < b->nattrs && a->max_len; i++) {
+        if (b->attr[i].kind != WB55_BLE_ATTR_FREE && b->attr[i].at >= end) {
+            b->attr[i].at -= a->max_len;
+        }
+    }
+    a->kind = WB55_BLE_ATTR_FREE;
+}
+
+/* is there room for `records` more, with values of `bytes` in all? */
+static bool attr_room(const WB55BleState *b, int records, int bytes)
+{
+    int have = WB55_BLE_ATTRS - b->nattrs;
+
+    for (int i = 0; i < b->nattrs; i++) {
+        have += b->attr[i].kind == WB55_BLE_ATTR_FREE;
+    }
+    return have >= records && b->values_used + bytes <= WB55_BLE_VALUES;
+}
+
 static void attr_uuid(WB55BleAttr *a, int type, const uint8_t *uuid)
 {
     a->uuid_type = type;
@@ -476,7 +503,9 @@ static uint16_t char_new(WB55BleState *b, WB55BleService *svc, int uuid_type,
     uint16_t h = svc->next;
     WB55BleAttr *a;
 
-    if (h + need - 1 > svc->last) {
+    /* (all of it or nothing: a part would keep its handles) */
+    if (h + need - 1 > svc->last ||
+        !attr_room(b, need, max_len + 2 * (need - 2))) {
         return 0;
     }
     a = attr_new(b, h, svc->handle, WB55_BLE_ATTR_CHAR, 0);
@@ -572,9 +601,21 @@ static void char_del(WB55BleState *b, WB55BleService *svc, uint16_t handle)
         WB55BleAttr *a = &b->attr[i];
         if (a->kind != WB55_BLE_ATTR_FREE && a->service == svc->handle &&
             a->handle >= handle && a->handle < end) {
-            a->kind = WB55_BLE_ATTR_FREE;
+            attr_free(b, a);
         }
     }
+}
+
+/* Remove a service, with all that is in it */
+static void svc_del(WB55BleState *b, WB55BleService *svc)
+{
+    for (int i = 0; i < b->nattrs; i++) {
+        if (b->attr[i].kind != WB55_BLE_ATTR_FREE &&
+            b->attr[i].service == svc->handle) {
+            attr_free(b, &b->attr[i]);
+        }
+    }
+    memset(svc, 0, sizeof(*svc));
 }
 
 /* the value of a characteristic of a service, by its declaration */
@@ -800,6 +841,7 @@ static void ble_conn_drop(WB55BleState *b)
     b->sec = 0;
     b->pair = WB55_BLE_PAIR_NONE;
     b->pair_flags = 0;
+    b->pair_opts = 0;                   /* (one that waits for CPU1's word) */
     b->indications = 0;
     b->mtu = ATT_MTU_MIN;
     for (int i = 0; i < b->nattrs; i++) {
@@ -2134,12 +2176,7 @@ static void ble_command(WB55IpccState *s, uint16_t op, const uint8_t *p,
         if (plen < 2 || !(svc = svc_find(b, le16(p)))) {
             rp[0] = ST_INVALID_HANDLE;
         } else {
-            for (int i = 0; i < b->nattrs; i++) {
-                if (b->attr[i].service == svc->handle) {
-                    b->attr[i].kind = WB55_BLE_ATTR_FREE;
-                }
-            }
-            memset(svc, 0, sizeof(*svc));
+            svc_del(b, svc);
         }
         break;
     default:
@@ -2202,8 +2239,14 @@ static bool ble_state_ok(void *opaque, int version_id)
         return false;
     }
     for (int i = 0; i < b->nattrs; i++) {
-        if (b->attr[i].at + b->attr[i].max_len > WB55_BLE_VALUES ||
-            b->attr[i].len > b->attr[i].max_len) {
+        if (b->attr[i].kind != WB55_BLE_ATTR_FREE &&
+            (b->attr[i].at + b->attr[i].max_len > b->values_used ||
+             b->attr[i].len > b->attr[i].max_len)) {
+            return false;
+        }
+    }
+    for (int i = 0; i < b->npending; i++) {
+        if (b->pending[i].buf > WB55_BLE_BUF_SYS) {
             return false;
         }
     }
