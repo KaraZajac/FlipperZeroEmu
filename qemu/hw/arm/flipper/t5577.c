@@ -255,37 +255,40 @@ static void t5_psk(T5Cycles *c, const uint8_t *b, int nb, int rate, int cf,
 }
 
 /* fsk_osc: whole cycles of f0 (a 0) or f1 (a 1) field clocks; a bit lasts
- * until the cycles add up past the bit rate, and the excess carries over.
- * The loop is complete once a pass over the data starts at a phase seen
- * before. */
+ * until the cycles add up past the bit rate, and the excess carries over: into
+ * the next bit, and past it where a cycle is longer than a bit (RF/10 at a
+ * rate of RF/8, or the X-mode's rates down to RF/2).  The loop is complete
+ * once a pass over the data starts at a bit and a phase seen before. */
 static void t5_fsk(T5Cycles *c, const uint8_t *b, int nb, int rate, int f0, int f1)
 {
     size_t start[256];
-    int phase = 0;
+    int bit = 0, phase = 0;             /* phase: up to the rate, 128 at most */
 
     for (int i = 0; i < ARRAY_SIZE(start); i++) {
         start[i] = SIZE_MAX;
     }
     while (!c->full) {
-        if (start[phase] != SIZE_MAX) {     /* the loop: from there to here */
-            memmove(c->lv, c->lv + start[phase], c->n - start[phase]);
-            c->n -= start[phase];
+        int at = bit * (rate + 1) + phase;
+
+        /* (the last cycle of a pass, 10 clocks at most, reaches past its
+         * end by less than itself: 4 bits at RF/2, none from RF/10 up) */
+        g_assert(at < ARRAY_SIZE(start));
+        if (start[at] != SIZE_MAX) {        /* the loop: from there to here */
+            memmove(c->lv, c->lv + start[at], c->n - start[at]);
+            c->n -= start[at];
             return;
         }
-        start[phase] = c->n;
-        for (int i = 0; i < nb; i++) {
-            for (;;) {
-                int p = b[i] ? f1 : f0;
+        start[at] = c->n;
+        while (bit < nb) {
+            int p = b[bit] ? f1 : f0;
 
-                phase += p;
-                t5_add(c, 1, p / 2);
-                t5_add(c, 0, p - p / 2);
-                if (phase > rate) {
-                    phase -= rate;
-                    break;
-                }
+            t5_add(c, 1, p / 2);
+            t5_add(c, 0, p - p / 2);
+            for (phase += p; phase > rate; phase -= rate) {
+                bit++;
             }
         }
+        bit -= nb;
     }
 }
 
