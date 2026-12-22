@@ -88,9 +88,22 @@ static MemTxResult soc_gpio_tap_write(void *opaque, hwaddr addr, uint64_t data,
     struct WB55GpioTap *tap = opaque;
     WB55SocState *s = tap->soc;
     MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&s->gpio[tap->port]), 0);
-    MemTxResult r = memory_region_dispatch_write(mr, addr, data, size_memop(size),
-                                                 attrs);
+    MemTxResult r;
 
+    if (size < 4) {
+        /* A byte or two written, which the chip allows (RM0434 9.4) and
+         * QEMU's GPIO model does not: the register as it is with these
+         * bytes in it.  BSRR and BRR act on ones, and read as zeros. */
+        uint64_t word = 0;
+
+        r = memory_region_dispatch_read(mr, addr & ~3, &word, MO_32, attrs);
+        if (r != MEMTX_OK) {
+            return r;
+        }
+        data = deposit64(word, (addr & 3) * 8, size * 8, data);
+        addr &= ~3;
+    }
+    r = memory_region_dispatch_write(mr, addr, data, MO_32, attrs);
     if ((addr == 0x00 || addr == 0x04 || addr == 0x0c || addr == 0x14 ||
          addr == 0x18 || addr == 0x28) && s->out_written) {
         s->out_written(s->gpio_hook_opaque, tap->port, addr, data);
