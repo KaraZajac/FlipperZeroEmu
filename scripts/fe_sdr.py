@@ -256,10 +256,13 @@ class IqStream(Source):
 
     def __init__(self, path, fmt, rate, center, loop):
         self.stdin = path == "-"
-        self.f = sys.stdin.buffer if self.stdin else open(path, "rb")
         dtype, self.off, self.scale = self.FORMATS[fmt]
         self.dtype = np.dtype(dtype)
         self.size = 2 * self.dtype.itemsize
+        if pathlib.Path(path).is_file() and \
+                pathlib.Path(path).stat().st_size < self.size:
+            raise ValueError(f"{path}: the recording is empty")
+        self.f = sys.stdin.buffer if self.stdin else open(path, "rb")
         self.rate, self.center, self.loop = rate, center, loop
         self.name = "stdin" if self.stdin else pathlib.Path(path).name
         self.name += f" ({fmt}, {rate / 1e6:g} MS/s at {center / 1e6:.3f} MHz)"
@@ -270,7 +273,10 @@ class IqStream(Source):
         while len(data) < n * self.size:
             chunk = self.f.read(n * self.size - len(data))
             if not chunk:
-                if self.loop and not self.stdin:
+                if self.loop and not self.stdin and self.f.tell():
+                    # (half a sample at its end goes: I and Q would change
+                    # places from there on)
+                    data = data[:len(data) // self.size * self.size]
                     self.f.seek(0)
                     continue
                 break
@@ -359,6 +365,13 @@ class Channel:
             pos += self.A
         self.buf = buf[pos:]
         return (np.concatenate(out) if out else np.zeros(0)).astype(np.complex64)
+
+    def rest(self):
+        """What the last samples come to that are not a frame yet, when no
+        more will come"""
+        left = len(self.buf) - self.P
+        y = self.process(np.zeros(self.N, np.complex64))
+        return y[:math.ceil(left * self.M / self.N)]
 
 
 def moving_average(x, w, tail):
@@ -522,6 +535,13 @@ class Edges:
             runs[0][1] = 1000
         return out
 
+    def rest(self):
+        """The newest run, when nothing will come after it"""
+        out = [us if level else -us for level, us in self.runs
+               if us >= self.min_us]
+        self.runs = []
+        return out
+
 
 class Spectrum:
     """The band's power, Welch-averaged, as dBm per bin: the median bin is
@@ -650,7 +670,17 @@ class Bridge:
                            if cfg["mod"] == "ook" else
                            FskSlicer(self.chan.rate, baud, dev, self.args.squelch))
             self.edges = Edges(self.chan.rate, self.slicer.min_us)
-        durs = self.edges.push(self.slicer.process(self.chan.process(x)))
+        self.heard(epoch, self.edges.push(self.slicer.process(
+            self.chan.process(x))))
+
+    def finish(self):
+        """The recording has ended: what the filter still has of it, and the
+        level that was on at its last sample"""
+        if self.epoch is not None:
+            self.heard(self.epoch, self.edges.push(self.slicer.process(
+                self.chan.rest())) + self.edges.rest())
+
+    def heard(self, epoch, durs):
         if durs:
             self.send(f"rx {epoch} " + " ".join(map(str, durs)) + "\n")
             self.stats["edges"] += len(durs)
@@ -677,10 +707,11 @@ class Bridge:
     def run(self):
         while True:
             x = self.src.read(self.block)
-            if x is None:
+            if x is None:                       # the recording ended
+                self.finish()
                 if self.recording:              # the rest plays, then the
                     self.send("air end\n")      # line goes low
-                return 0                        # the recording ended
+                return 0
             self.poll_link()
             if self.src.skip:
                 n = min(self.src.skip, len(x))

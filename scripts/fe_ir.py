@@ -11,8 +11,9 @@ exactly what a real remote produces.
     fe_ir.py NEC 0x04 0x08              -> mark/space durations in µs
     fe_ir.py remote.ir Power            -> a signal from a Flipper .ir file
 """
-import pathlib
 import sys
+
+import fe_text
 
 # name: (preamble (mark, space) | None, bit1 (mark, space), bit0 (mark, space),
 #        manchester, bits, repeats, frame period µs)
@@ -129,6 +130,8 @@ def to_marks_spaces(pairs):
 
 
 def encode(proto, address, command, repeats=None):
+    if proto not in SPECS:
+        raise ValueError(f"unknown protocol {proto!r}; have {', '.join(SPECS)}")
     spec = SPECS[proto]
     repeats = spec[5] if repeats is None else repeats
     pairs = []
@@ -140,32 +143,44 @@ def encode(proto, address, command, repeats=None):
     return to_marks_spaces(pairs)
 
 
-def parse_ir_file(path, name=None):
-    """A signal from a Flipper .ir file: ('raw', durations) or ('parsed', p, a, c)."""
-    blocks, cur = [], {}
-    for line in pathlib.Path(path).read_text().splitlines():
-        line = line.strip()
-        if line.startswith("#") or not line:
-            if cur:
-                blocks.append(cur)
-                cur = {}
+def signals(path):
+    """The signals of a Flipper .ir file, in its order: a dict of each one's
+    lines.  As the firmware reads it, a signal is from its `name` to the next
+    one's: comments and empty lines may be anywhere, and need not be."""
+    found = []
+    for line in fe_text.read(path).splitlines():
+        key, colon, value = line.partition(":")
+        key = key.strip()
+        if line.startswith("#") or not colon:
             continue
-        key, _, value = line.partition(":")
-        cur[key.strip()] = value.strip()
-    if cur:
-        blocks.append(cur)
-    sigs = [b for b in blocks if "name" in b and "type" in b]
+        if key == "name":
+            found.append({})
+        if found:
+            found[-1].setdefault(key, value.strip())
+    return [s for s in found if "type" in s]
+
+
+def parse_ir_file(path, name=None):
+    """A signal of a Flipper .ir file, the first or the one of that name:
+    (its name, its marks and spaces in µs)"""
+    sigs = signals(path)
     if not sigs:
         raise ValueError(f"{path}: no signals")
     if name:
-        sigs = [b for b in sigs if b["name"] == name]
+        sigs = [s for s in sigs if s["name"] == name]
         if not sigs:
             raise ValueError(f"{path}: no signal named {name!r}")
-    b = sigs[0]
-    if b["type"] == "raw":
-        return b["name"], [abs(int(x)) for x in b["data"].split()]
-    le = lambda s: int.from_bytes(bytes(int(x, 16) for x in s.split()), "little")
-    return b["name"], encode(b["protocol"], le(b["address"]), le(b["command"]))
+    s = sigs[0]
+    try:
+        if s["type"] == "raw":
+            return s["name"], [abs(int(x)) for x in s["data"].split()]
+        le = lambda v: int.from_bytes(bytes(int(x, 16) for x in v.split()),
+                                      "little")
+        return s["name"], encode(s["protocol"], le(s["address"]),
+                                 le(s["command"]))
+    except KeyError as e:
+        raise ValueError(f"{path}: the signal {s['name']!r} has no "
+                         f"`{e.args[0]}`") from None
 
 
 def main():

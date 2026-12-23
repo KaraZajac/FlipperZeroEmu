@@ -78,6 +78,26 @@ def instead(thing, **names):
             setattr(thing, k, v)
 
 
+@contextlib.contextmanager
+def little_memory(megabytes=400):
+    """A file that asks for all the memory there is has this much more, and
+    then a MemoryError (which is no sentence, and fails the check)"""
+    import resource
+    try:
+        with open("/proc/self/statm") as f:
+            now = int(f.read().split()[0]) * resource.getpagesize()
+        soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+        resource.setrlimit(resource.RLIMIT_AS,
+                           (now + (megabytes << 20), hard))
+    except (OSError, ValueError):       # (not on a Mac)
+        yield
+        return
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_AS, (soft, hard))
+
+
 def command(L, *words):
     """A launcher command, in this process: (its exit status or what it
     ended with, all it printed)"""
@@ -793,10 +813,301 @@ def back(L, work):
           got is True and not ways, f"{got!r} {ways}")
 
 
+# -------------------------------------------------- files that people share
+
+def remotes(L, work):
+    """Flipper .ir and .sub files"""
+    import fe_ir
+    import fe_subghz
+
+    def signal_of(name, command, more=""):
+        return (f"name: {name}\n{more}type: parsed\nprotocol: NEC\n"
+                f"address: 04 00 00 00\ncommand: {command:02X} 00 00 00\n")
+    head, path = "Filetype: IR signals file\nVersion: 1\n", work / "x.ir"
+
+    def reads(body, name=None):
+        path.write_bytes(body if isinstance(body, bytes) else body.encode())
+        return said(fe_ir.parse_ir_file, path, name)[0]
+    one = [("A", fe_ir.encode("NEC", 4, 8)), ("B", fe_ir.encode("NEC", 4, 9))]
+    ways = {"with nothing between them": signal_of("A", 8) + signal_of("B", 9),
+            "with a comment inside one": signal_of("A", 8, "# mine\n\n") + "#\n"
+            + signal_of("B", 9)}
+    for what, body in ways.items():
+        got = [reads(head + body, n) for n in ("A", "B")] + [reads(head + body)]
+        check(f"a remote's signals {what}: each has its own name and data, as "
+              "the firmware reads them", got == [*one, one[0]], got)
+    got = reads((head + "# T\xe9l\xe9\n" + signal_of("A", 8)).encode("latin-1"))
+    check("... and a letter in a comment that is no UTF-8 does not end the "
+          "file", got == one[0], got)
+    got = [reads(head), reads(head + "name: A\ntype: raw\n"),
+           reads(head + "name: A\ntype: parsed\nprotocol: XYZ\naddress: 04\n"
+                 "command: 08\n")]
+    check("a remote with no signal, or half of one, or a protocol that is "
+          "none: said",
+          all(isinstance(e, ValueError) for e in got) and "no `data`" in
+          str(got[1]) and "unknown protocol" in str(got[2]), got)
+
+    path = work / "x.sub"
+
+    def sub(**lines):
+        text = {"Filetype": "Flipper SubGhz Key File", "Version": 1,
+                "Frequency": 433920000, "Protocol": "Princeton", "Bit": 24,
+                "Key": "00 00 00 00 00 95 D5 D4", "TE": 400, **lines}
+        path.write_text("".join(f"{k}: {v}\n" for k, v in text.items()
+                                if v is not None))
+        return said(fe_subghz.parse_sub, path)[0]
+    pauses = [sub(Guard_time=g)[1][49] for g in (0, 14, 15, 72, 73)] + \
+        [sub()[1][49]]
+    check("a Princeton key's guard time out of 15 to 72 is 30, as in the "
+          "firmware", pauses == [-12000, -12000, -6000, -28800, -12000,
+                                 -12000], pauses)
+    got = [sub(Bit=2000000000), sub(Bit=0), sub(TE=0), sub(Protocol="CAME",
+                                                           Bit=2000000000),
+           sub(Key=None), sub(Protocol="XYZ")]
+    check("a key of two thousand million bits, or of none, or with a line "
+          "that is missing: said, and nothing is made of it",
+          all(isinstance(e, ValueError) for e in got), got)
+
+
+def nfc(L, work):
+    """Flipper .nfc files and a Proxmark3's dumps"""
+    import fe_nfc
+    uid = bytes.fromhex("04A1B2C3D4E5F6")
+    path, dump = work / "x.nfc", work / "x.json"
+
+    def reads(text):
+        path.write_text(text)
+        return said(lambda: fe_nfc.describe(fe_nfc.parse_nfc(path)))[0]
+    good = {kind: make(bytes.fromhex(u)) for kind, make, u in (
+        ("ulc", fe_nfc.sample_ulc, uid.hex()),
+        ("desfire", fe_nfc.sample_desfire, uid.hex()),
+        ("classic", fe_nfc.sample_classic, "01020304"),
+        ("st25tb", fe_nfc.sample_st25tb, "D0021C0011223344"),
+        ("slix", fe_nfc.sample_slix, "E004010811223344"),
+        ("felica", fe_nfc.sample_felica, "0102030405060708"),
+        ("iso14443b", fe_nfc.sample_iso14443b, "01020304"),
+        ("emv", fe_nfc.sample_emv, uid.hex()),
+        ("t4t", fe_nfc.sample_t4t, uid.hex()))}
+    lines = {k: len(str(reads(text)).splitlines()) for k, text in good.items()}
+    check("a Flipper's file of each kind of card is read",
+          all(n > 5 for n in lines.values()), lines)
+
+    # every line of a file, one at a time, gone or with something else in it
+    wrong, tried = [], 0
+    for kind, text in good.items():
+        rows = text.splitlines()
+        for i, row in enumerate(rows):
+            if row.startswith("Filetype") or (row.startswith(("Block", "Page"))
+                                              and i % 16):
+                continue
+            key = row.partition(":")[0]
+            for new in (None, f"{key}:", f"{key}: -1", f"{key}: 99999999999999",
+                        f"{key}: zz", f"{key}: FF FF", f"{key}: \x1b[31m"):
+                got = reads("\n".join(rows[:i] + ([new] if new else [])
+                                      + rows[i + 1:]) + "\n")
+                tried += 1
+                if not isinstance(got, (str, ValueError)) or len(str(got)) > \
+                        1 << 20 or "\x1b" in str(got):
+                    wrong.append((kind, new or f"no {key}", repr(got)[:90]))
+    check(f"... and one with a line that is gone or damaged ({tried} files) is "
+          "a card or a sentence, of no more than a card's size, and has "
+          "nothing in it for the terminal", not wrong, wrong[:8])
+    got = reads(good["ulc"].replace("Pages total: 48", "Pages total: 3000000"))
+    many = reads(good["slix"].replace("Block Count: 80", "Block Count: 900000000")
+                 .replace("Block Size: 04", "Block Size: 00"))
+    check("a tag of three million pages, and one of 900 million blocks of no "
+          "bytes: said, and nothing is made of them",
+          isinstance(got, ValueError) and "510 at most" in str(got) and
+          isinstance(many, ValueError), f"{got!r} {str(many)[:200]}")
+
+    def pm3(d):
+        dump.write_text(d if isinstance(d, str) else json.dumps(d))
+        return said(fe_nfc.describe_pm3, dump)[0]
+    pages = {str(i): f"{i:08X}" for i in range(48)}
+    card = {"UID": uid.hex(), "Version": "00" * 8}
+    got = pm3({"FileType": "mfu", "Card": card, "blocks": pages})
+    check("a Proxmark3's dump of a MIFARE Ultralight C is one: 48 pages and "
+          "its authentication", "\nulc 1\n" in str(got) and
+          str(got).count("\nmem ") == 48, got)
+    short = {k: v for k, v in pages.items() if int(k) < 44}
+    got = pm3({"FileType": "mfu", "Card": card, "blocks": short})
+    file = fe_nfc.nfc_file(str(got))
+    check("... without its key too (44 pages: the key is zeros then), and as "
+          "a Flipper's file", str(got).count("\nmem ") == 48 and
+          "type: Mifare Ultralight C\n" in file and "Pages total: 48" in file,
+          got)
+    small = pm3({"FileType": "mfu", "Card": card,
+                 "blocks": {k: v for k, v in pages.items() if int(k) < 16}})
+    check("... and an Ultralight of 16 pages is none",
+          str(small).count("\nmem ") == 16 and "ulc" not in str(small), small)
+    bad = [pm3(d) for d in (
+        "[]", "3", "{", "[" * 100000, {}, {"blocks": 5}, {"blocks": {"x": ""}},
+        {"FileType": "mfu", "Card": card, "blocks": {"0": "00", "2": "11"}},
+        {"FileType": "mfu", "Card": card, "blocks": {"0": "00"}},
+        {"FileType": "mfu", "Card": [], "blocks": pages},
+        {"FileType": "mfc v2", "Card": card, "blocks": pages},
+        {"FileType": "mfcard", "Card": {**card, "SAK": 8, "ATQA": None},
+         "blocks": {str(i): "00" * 16 for i in range(64)}})]
+    check("a dump that is none, or is damaged, or lacks a page: said",
+          all(isinstance(e, ValueError) for e in bad),
+          [repr(e)[:90] for e in bad])
+
+
+def keys(L, work):
+    """125 kHz tags, iButton keys, and names on the terminal"""
+    import fe_ibutton
+    import fe_rfid
+    import fe_text
+    make = lambda *a: said(fe_ibutton.describe_new, *a)[0]
+    serial = bytes.fromhex("23456789ABCD")
+    crc = fe_ibutton.maxim_crc8(b"\x01" + serial)
+    rom = "\nrom " + (b"\x01" + serial + bytes([crc])).hex(" ") + "\n"
+    got = [make("ds1990", d) for d in (
+        serial, serial + bytes([crc]), b"\x01" + serial,
+        b"\x01" + serial + bytes([crc]))]
+    check("an iButton key by its serial, with or without its family and CRC: "
+          "the same key", all(rom in str(d) for d in got), got)
+    got = make("ds1990", b"\x02" + serial)
+    check("... and seven bytes of another family are refused, not made into "
+          "another key", isinstance(got, ValueError) and "family code 01" in
+          str(got), got)
+
+    path = work / "x.txt"
+    path.write_text("Filetype: FlipperEmu RFID capture\nCycles: 2000000000 -5\n")
+    got, _ = said(fe_rfid.parse_capture, path)
+    check("a 125 kHz capture of four hours in a line: said, and nothing is "
+          "made of it", isinstance(got, ValueError), got)
+    path = work / "x.rfid"
+    path.write_text("Filetype: Flipper RFID key\nKey type: EM4100\n")
+    got, _ = said(fe_rfid.parse_rfid, path)
+    check("a .rfid file without its data: said",
+          isinstance(got, ValueError) and "`Data`" in str(got), got)
+
+    name = "T\u00e9l\u00e9 \u4e2d \U0001f4fa\x1b]0;x\x07\x9b2J\r\n\u202eabc"
+    got = fe_text.shown(name)
+    check("a name out of a file has nothing in it that the terminal takes for "
+          "a command, and all of its letters",
+          got == "T\u00e9l\u00e9 \u4e2d \U0001f4fa?]0;x??2J???abc", repr(got))
+    dev = new_device(L, "names")
+    (work / "n.ir").write_text("Filetype: IR signals file\nVersion: 1\nname: "
+                               "\x1b]0;mine\x07TV\ntype: raw\ndata: 500 500\n")
+    import fe_monitor
+    with instead(L.Device, running=lambda self: True), \
+            instead(fe_monitor, Monitor=lambda path: Asked()):
+        got, out = command(L, "-d", "names", "ir", work / "n.ir")
+        _, held = command(L, "-d", "names", "rfid", "EM4100", "DC69660F12")
+    check("... as `ir` prints it", got == 0 and "\x1b" not in out and
+          "?]0;mine?TV" in out and "EM4100" in held and
+          "EM4100" in dev.held()["rfid"], (got, out, held))
+
+
+def recordings(L, work):
+    """An IQ recording for the Sub-GHz radio, without the radio"""
+    import fe_nfc_link
+    import fe_sdr
+    got, _ = said(fe_nfc_link.make_card, "script", argparse.Namespace(uid=None))
+    check("nfc --link script, without its file: said",
+          isinstance(got, ValueError) and "which file" in str(got), repr(got))
+    try:
+        import numpy as np
+    except ImportError:
+        print("  (no numpy here: the recordings' checks are left out)")
+        return
+    path, rate = work / "x.cs8", 250000
+    with instead(fe_sdr, np=np):
+        def stream(data, loop=True):
+            path.write_bytes(data)
+            src = fe_sdr.IqStream(str(path), "cs8", rate, 433.92e6, loop)
+            src.t0 = -1e9                       # (as fast as it can)
+            return src
+        got = [said(stream, data)[0] for data in (b"", b"\x01")]
+        check("a recording with nothing in it: said (--loop went round in it "
+              "for ever)", all(isinstance(e, ValueError) and "empty" in str(e)
+                               for e in got), got)
+        src = stream(bytes([10, 20] * 500 + [10]))
+        x = np.concatenate([src.read(700) for _ in range(5)]) * 128
+        check("... and one that ends in half a sample goes round with I and Q "
+              "in their places", len(x) == 3500 and set(x.tolist()) == {10 + 20j},
+              set(x.tolist()))
+
+        # 20 marks and one that is on for longer, and noise after it
+        def heard(silence):
+            bits = np.concatenate([np.repeat(
+                [0.0] * 60 + [1.0, 0.0] * 20 + [1.0] * 4, 250), np.zeros(silence)])
+            rng = np.random.default_rng(1)
+            tone = np.exp(-2j * np.pi * 20000 * np.arange(len(bits)) / rate)
+            iq = 0.6 * bits * tone + 0.012 * (
+                rng.standard_normal(len(bits)) + 1j * rng.standard_normal(
+                    len(bits)))
+            both = np.column_stack([iq.real, iq.imag]) * 127
+            src, sent = stream(both.astype(np.int8).tobytes(), loop=False), []
+            src.skip = 0
+            args = argparse.Namespace(squelch=12.0, rssi_offset=0.0, quiet=True,
+                                      follow=False)
+
+            def listen(c):
+                while c.recv(4096):
+                    pass
+            with monitor(listen) as link:
+                bridge = fe_sdr.Bridge(link, src, args)
+                bridge.poll_link = lambda: None
+                bridge.send = sent.append
+                bridge.cfg = {"state": "rx", "mod": "ook", "epoch": "1",
+                              "freq": "433900000", "bw": "58000",
+                              "rate": "1000", "dev": "0"}
+                got, _ = said(bridge.run)
+            return got, [int(d) for line in sent if line.startswith("rx ")
+                         for d in line.split()[2:]], sent[-1]
+        got, levels, last = heard(0)
+        marks = [d for d in levels if d > 0]
+        check("a recording is heard to its end: the mark in its last filter's "
+              "length too",
+              got == 0 and len(marks) == 21 and abs(marks[-1] - 4000) < 60 and
+              last == "air end\n", f"{got!r} {marks} {last!r}")
+        ends = {}
+        for silence in (500, 2500, 3 * rate):
+            levels = heard(silence)[1]
+            low = 0                     # (µs since the last mark)
+            while levels[-1] < 0:
+                low -= levels.pop()
+            ends[silence] = levels[-1], low
+        check("... and one that ends in noise, 2 ms, 10 ms or 3 s of it: that "
+              "long a low, with no pulse at its end",
+              all(abs(ends[n][0] - 4000) < 60 and abs(ends[n][1] - 4 * n) < 60
+                  for n in (500, 2500)) and ends[3 * rate][1] > 2500000, ends)
+
+
+def old_python(L, work):
+    """Python before 3.12 refuses an f-string with a backslash, a comment or
+    its own quote in an expression"""
+    import tokenize
+    if sys.version_info < (3, 12):
+        return                          # (it reads the files itself)
+    kind = tokenize.tok_name
+    found, files = [], [ROOT / "flipperemu", *(ROOT / "scripts").glob("*.py")]
+    for path in files:
+        quotes = []
+        with open(path, "rb") as f:
+            for t in tokenize.tokenize(f.readline):
+                name, text = kind[t.type], t.string.lstrip("rRbBuUfF")
+                if quotes and name != "FSTRING_MIDDLE" and (
+                        "\\" in t.string or name == "COMMENT" or
+                        (name in ("STRING", "FSTRING_START") and
+                         len(quotes[-1]) == 1 and text[:1] == quotes[-1])):
+                    found.append(f"{path.name}:{t.start[0]}")
+                if name == "FSTRING_START":
+                    quotes.append(text)
+                elif name == "FSTRING_END":
+                    quotes.pop()
+    check(f"nothing in the {len(files)} programs that only Python 3.12 and "
+          "later reads", not found, found)
+
+
 PARTS = {"firmware": firmware, "cards": cards, "undo": undo, "copies": copies,
          "stop": stop, "pins": pins, "monitor": talking, "signals": signals,
          "port": port, "slot": slot, "update": update, "apps": apps,
-         "back": back}
+         "back": back, "remotes": remotes, "nfc": nfc, "keys": keys,
+         "recordings": recordings, "python": old_python}
 
 
 def main():
@@ -814,7 +1125,9 @@ def main():
             if not args.parts or name in args.parts or \
                     (name == "firmware" and "undo" in args.parts):
                 L = launcher(work)      # (each part its own)
-                part(L, work)
+                with little_memory() if part in (remotes, nfc, keys) else \
+                        contextlib.nullcontext():
+                    part(L, work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     bad = [label for label, ok in results if not ok]

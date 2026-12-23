@@ -44,6 +44,7 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import fe_nfc  # noqa: E402
+import fe_text  # noqa: E402
 
 
 def crc_a(data):
@@ -1445,8 +1446,8 @@ def read_vicinity(link, say=lambda text: None):
     out = ["Filetype: Flipper NFC device", "Version: 4",
            f"Device type: {'SLIX' if slix else 'ISO15693-3'}", f"UID: {up(uid)}",
            f"DSFID: {info.get('dsfid', bytes((dsfid,)))[0]:02X}",
-           f"AFI: {info.get('afi', b'\x00')[0]:02X}",
-           f"IC Reference: {info.get('ic', b'\x00')[0]:02X}",
+           f"AFI: {info.get('afi', bytes(1))[0]:02X}",
+           f"IC Reference: {info.get('ic', bytes(1))[0]:02X}",
            f"Block Count: {count}", f"Block Size: {size:02X}",
            f"Data Content: {up(data)}", f"Security Status: {up(status)}"]
     if signature and len(signature) >= 33:
@@ -1477,19 +1478,18 @@ def main():
         link.on()
         if args.program == "classic":
             text, (read, total) = read_classic(
-                link, pathlib.Path(args.card).read_text(), say)
+                link, fe_text.read(args.card), say)
             done, words = read == total, f"read {read} of {total} blocks"
         elif args.program == "iso-dep":
             text, done = read_iso_dep(link, say)
             words = "an ISO14443-4A card" if done else "a card with no ATS"
         elif args.program == "ulc":
             text, (read, total) = read_ulc(
-                link, pathlib.Path(args.card).read_text(), say)
+                link, fe_text.read(args.card), say)
             done, words = read == total, f"read {read} of {total} pages"
         elif args.program == "felica":
             text, (read, total) = read_felica(
-                link, say, pathlib.Path(args.card).read_text()
-                if args.card else None)
+                link, say, fe_text.read(args.card) if args.card else None)
             done, words = read > 0, f"read {read} of {total} blocks"
         elif args.program == "iso15693":
             text, (read, total) = read_vicinity(link, say)
@@ -1497,7 +1497,7 @@ def main():
                 f"read {read} of {total} blocks"
         elif args.program == "mfplus":
             text, (read, total) = read_mfplus(
-                link, pathlib.Path(args.card).read_text(), say)
+                link, fe_text.read(args.card), say)
             done, words = read == total, f"read {read} of {total} blocks"
         else:
             text, length = read_t4t(link, say)

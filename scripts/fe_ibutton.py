@@ -26,6 +26,8 @@ protocols/misc): what the Flipper's comparator sees while it reads one.
 import pathlib
 import sys
 
+import fe_text
+
 # family code: (name, READ MEMORY address bytes, memory size)
 FAMILIES = {
     0x01: ("DS1990", 0, 0),
@@ -151,7 +153,7 @@ def wave(name, values):
 def parse_capture(path):
     """Signed microseconds (+ high) from a FlipperEmu iButton capture."""
     wave, kind = [], None
-    for line in pathlib.Path(path).read_text().splitlines():
+    for line in fe_text.read(path).splitlines():
         key, _, value = line.partition(":")
         if key == "Filetype":
             kind = value.strip()
@@ -221,7 +223,7 @@ def decode_capture(wave):
 
 def parse_ibtn(path):
     fields = {}
-    for line in pathlib.Path(path).read_text().splitlines():
+    for line in fe_text.read(path).splitlines():
         if line.startswith("#") or ":" not in line:
             continue
         key, _, value = line.partition(":")
@@ -235,7 +237,7 @@ def describe(fields):
     """The description for a .ibtn file (format version 1 or 2)."""
     proto = fields.get("Protocol") or fields.get("Key type", "")
     if proto in ("Cyfral", "Metakom"):
-        data = hexbytes(fields["Data"])
+        data = hexbytes(fields.get("Data", ""))
         return wave(proto, cyfral_wave(data) if proto == "Cyfral" else metakom_wave(data))
     rom = hexbytes(fields.get("Rom Data") or fields.get("Data", ""))
     if len(rom) != 8:
@@ -255,8 +257,11 @@ def describe_new(kind, data):
         return wave("Metakom", metakom_wave(data))
     families = {name.lower(): code for code, (name, _, _) in FAMILIES.items()}
     if kind in families:
-        if len(data) == 6 or (len(data) == 7 and data[0] != families[kind]):
-            data = bytes([families[kind]]) + bytes(data)[:6]   # serial only
+        first = bytes([families[kind]])
+        if len(data) == 6:                      # the serial only
+            data = first + bytes(data)
+        elif len(data) == 7 and maxim_crc8(first + bytes(data)) == 0:
+            data = first + bytes(data)          # the serial and its CRC
         rom = rom_of(data)
         if rom[0] != families[kind]:
             raise ValueError(f"a {kind.upper()} ROM starts with family code "

@@ -15,13 +15,17 @@ A key of a protocol that has an encoder here is sent as the firmware's own
 encoder for it sends it (lib/subghz/protocols), so the firmware's decoder
 reads it back; a .sub file with such a key works too.
 """
-import pathlib
 import sys
+
+import fe_text
 
 
 def princeton(key, bits=24, te=390, guard=30, repeats=4):
     """PT2262 fixed code, as the firmware's Princeton encoder sends it:
-    MSB first, 1 = high 3te / low te, 0 = high te / low 3te, stop bit, guard."""
+    MSB first, 1 = high 3te / low te, 0 = high te / low 3te, stop bit, guard
+    (30 in the place of one that is out of its range: princeton.c)."""
+    if not 15 <= guard <= 72:
+        guard = 30
     out = []
     for _ in range(repeats):
         for i in range(bits - 1, -1, -1):
@@ -86,6 +90,15 @@ ENCODERS = {"Princeton": ("princeton", princeton, 24),
 WORDS = {word: (name, make, bits) for name, (word, make, bits) in ENCODERS.items()}
 
 
+def in_range(name, bits, te=None):
+    """ValueError: a key that no remote sends.  (A file's 24 bits may as well
+    say 2400000000, and each has two durations.)"""
+    if not 1 <= bits <= 64:
+        raise ValueError(f"{name}: a key of {bits} bits (it has 1 to 64)")
+    if te is not None and not 1 <= te <= 100000:
+        raise ValueError(f"{name}: a TE of {te} µs")
+
+
 def encode(word, key, bits=None, te=None, shown=True):
     """A key of a protocol by its word here (`came`): (the protocol's name,
     the bits, the durations).  shown: the key is what the Flipper shows for
@@ -94,6 +107,7 @@ def encode(word, key, bits=None, te=None, shown=True):
     source says so); not shown: as a .sub file's Key."""
     name, make, default = WORDS[word.lower().replace("_", "-")]
     bits = bits or default
+    in_range(name, bits, te)
     if key >> bits:
         raise ValueError(f"{name}: the key {key:#x} has more than {bits} bits")
     if shown and name == "Linear":
@@ -104,10 +118,17 @@ def encode(word, key, bits=None, te=None, shown=True):
 
 
 def parse_sub(path):
-    """(frequency Hz, durations) from a Flipper .sub file: RAW captures, or
-    Princeton key files."""
+    """(frequency Hz, durations) from a Flipper .sub file: a RAW capture, or
+    a key of a protocol that has an encoder here"""
+    try:
+        return read_sub(path)
+    except KeyError as e:
+        raise ValueError(f"{path}: it has no `{e.args[0]}`") from None
+
+
+def read_sub(path):
     fields, raw = {}, []
-    for line in pathlib.Path(path).read_text().splitlines():
+    for line in fe_text.read(path).splitlines():
         key, _, value = line.partition(":")
         key, value = key.strip(), value.strip()
         if key == "RAW_Data":
@@ -125,6 +146,7 @@ def parse_sub(path):
         bits = int(fields.get("Bit", 24))
         te = int(fields.get("TE", 390))
         guard = int(fields.get("Guard_time", 30))
+        in_range(proto, bits, te)
         return freq, princeton(key, bits, te, guard)
     if proto in ENCODERS:
         word, make, default = ENCODERS[proto]

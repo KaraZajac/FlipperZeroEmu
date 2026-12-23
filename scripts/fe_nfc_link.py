@@ -292,7 +292,7 @@ def make_card(spec, args):
         import fe_pm3
         return fe_pm3.Pm3Relay(spec[4:] or None)
     if spec.startswith("script"):
-        path = spec.split(":", 1)[1] if ":" in spec else args.script
+        path = spec.partition(":")[2] or getattr(args, "script", None)
         if not path:
             raise ValueError("script: say which file (script:FILE.py)")
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))

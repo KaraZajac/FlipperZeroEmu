@@ -16,6 +16,8 @@ Flipper's comparator sees while reading: +high/-low µs at 125 kHz.
 import pathlib
 import sys
 
+import fe_text
+
 CYCLE_US = 8                    # one 125 kHz carrier cycle
 
 
@@ -600,10 +602,13 @@ def t5577_config(b0):
 
 # ------------------------------------------- emulation captures (rfid-tx)
 
+CAPTURE_MOST = 60 * 125000              # carrier cycles; one is a byte below
+
+
 def parse_capture(path):
     """Signed carrier cycles (+ load on) from a FlipperEmu RFID capture."""
     cycles, kind = [], None
-    for line in pathlib.Path(path).read_text().splitlines():
+    for line in fe_text.read(path).splitlines():
         key, _, value = line.partition(":")
         if key == "Filetype":
             kind = value.strip()
@@ -611,6 +616,9 @@ def parse_capture(path):
             cycles += [int(x) for x in value.split()]
     if kind != "FlipperEmu RFID capture":
         raise ValueError(f"{path}: not a FlipperEmu RFID capture")
+    if sum(map(abs, cycles)) > CAPTURE_MOST:
+        raise ValueError(f"{path}: a capture of more than "
+                         f"{CAPTURE_MOST // 125000} s")
     return cycles
 
 
@@ -688,11 +696,14 @@ def parse_hex(text):
 def parse_rfid(path):
     """(protocol, data) from a Flipper .rfid file."""
     fields = {}
-    for line in pathlib.Path(path).read_text().splitlines():
+    for line in fe_text.read(path).splitlines():
         key, _, value = line.partition(":")
         fields[key.strip()] = value.strip()
     if fields.get("Filetype") != "Flipper RFID key":
         raise ValueError(f"{path}: not a Flipper RFID key file")
+    for key in ("Key type", "Data"):
+        if key not in fields:
+            raise ValueError(f"{path}: it has no `{key}`")
     return fields["Key type"], parse_hex(fields["Data"])
 
 

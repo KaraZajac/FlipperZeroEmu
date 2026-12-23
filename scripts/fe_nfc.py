@@ -44,9 +44,10 @@ Proxmark3 dump is its client's JSON: `hf mf autopwn`, `hf mf dump`
 (FileType "mfcard", "mfc v2", "mfc v3") or `hf mfu dump` ("mfu").
 """
 import json
-import pathlib
 import re
 import sys
+
+import fe_text
 
 # NFC_LSB_ATQA_FORMAT_VERSION: files newer than this store ATQA MSB first
 LSB_ATQA_FORMAT_VERSION = 2
@@ -65,8 +66,19 @@ BLANK = {
 }
 
 
+T2_PAGES_MOST = 510             # the firmware's MF_ULTRALIGHT_MAX_PAGE_NUM
+
+
 def hexbytes(text):
     return bytes(0 if x == "??" else int(x, 16) for x in text.split())
+
+
+def hexline(text, size):
+    """The first `size` bytes of a file's line, for a description"""
+    data = hexbytes(text)[:size]
+    if len(data) != size:
+        raise ValueError(f"{len(data)} bytes where {size} are due: {text[:60]!r}")
+    return data.hex(" ")
 
 
 class Fields(dict):
@@ -77,7 +89,7 @@ class Fields(dict):
 
 def parse_nfc(path):
     """The key/value lines of a Flipper .nfc file (pages and blocks too)."""
-    fields = parse_nfc_text(pathlib.Path(path).read_text())
+    fields = parse_nfc_text(fe_text.read(path))
     if fields.get("Filetype") != "Flipper NFC device":
         raise ValueError(f"{path}: not a Flipper NFC device file")
     return fields
@@ -100,13 +112,13 @@ def describe_mfc(fields, atqa):
         raise ValueError(f"MIFARE Classic type {kind!r} is not supported")
     uid = hexbytes(fields["UID"])
     out = [f"# MIFARE Classic {kind}", "type mfc", f"uid {uid.hex(' ')}",
-           f"atqa {atqa.hex(' ')}", f"sak {fields.get('SAK', '08')}"]
+           f"atqa {atqa.hex(' ')}", f"sak {hexline(fields.get('SAK', '08'), 1)}"]
     for b in range(MFC_BLOCKS[kind]):
-        raw = fields.get(f"Block {b}", " ".join(["??"] * 16)).split()
+        raw = fields.get(f"Block {b}", " ".join(["??"] * 16)).split()[:16]
         if mfc_trailer(b):
             raw = [MFC_TRAILER[i:i + 1].hex() if x == "??" else x
                    for i, x in enumerate(raw)]
-        out.append(f"mem {' '.join('00' if x == '??' else x for x in raw)}")
+        out.append(f"mem {hexline(' '.join(raw), 16)}")
     return "\n".join(out) + "\n"
 
 
@@ -240,7 +252,7 @@ def describe_iso4(fields, atqa, desfire, plus=False):
     out = ["# MIFARE DESFire" if desfire else "# MIFARE Plus" if plus else
            "# NTAG4xx" if ntag4 else "# ISO14443-4A", "type iso4",
            f"uid {uid.hex(' ')}", f"atqa {atqa.hex(' ')}",
-           f"sak {fields.get('SAK', '20')}"]
+           f"sak {hexline(fields.get('SAK', '20'), 1)}"]
     # the ATS as the file has it: its format byte, the interface bytes that
     # the format byte says are there, the historical bytes (a length before)
     if fields.get("T0"):
@@ -303,10 +315,11 @@ def describe_iso4(fields, atqa, desfire, plus=False):
         rec(REC_FREE, int(fields["PICC Free Memory"]).to_bytes(3, "little"))
     rec(REC_APP, bytes(3) + keys("PICC"))
     ids = hexbytes(fields.get("Application IDs", ""))
-    for aid in (ids[i:i + 3] for i in range(0, len(ids) - 2, 3)):
+    # (each application and file once: a card has one of a name)
+    for aid in dict.fromkeys(ids[i:i + 3] for i in range(0, len(ids) - 2, 3)):
         prefix = f"Application {aid.hex()}"
         rec(REC_APP, aid + keys(prefix))
-        for fid in hexbytes(fields.get(f"{prefix} File IDs", "")):
+        for fid in dict.fromkeys(hexbytes(fields.get(f"{prefix} File IDs", ""))):
             fp = f"{prefix} File {fid}"
             kind = int(fields.get(f"{fp} Type", "00"), 16)
             number = lambda key, size: int(fields.get(f"{fp} {key}", "0")
@@ -408,9 +421,9 @@ def describe_st25tb(fields):
     if len(uid) != 8:
         raise ValueError("an ST25TB's UID is 8 bytes")
     out = [f"# ST25TB {kind}", "type st25tb", f"uid {uid.hex(' ')}",
-           f"otp {fields.get('System OTP Block', 'FF FF FF FF')}"]
+           f"otp {hexline(fields.get('System OTP Block', 'FF FF FF FF'), 4)}"]
     for b in range(ST25TB_BLOCKS[kind]):
-        out.append(f"mem {fields.get(f'Block {b}', 'FF FF FF FF')}")
+        out.append(f"mem {hexline(fields.get(f'Block {b}', 'FF FF FF FF'), 4)}")
     return "\n".join(out) + "\n"
 
 
@@ -593,16 +606,17 @@ def describe_iso15693(fields, slix):
     security = hexbytes(fields.get("Security Status", ""))
     if len(security) == count + 1:              # (an older file: a byte before)
         security = security[1:]
-    if not count or len(data) < count * size:
+    if not (0 < count <= 256 and 0 < size <= 32) or len(data) < count * size:
         raise ValueError("an ISO15693 dump has its blocks (Block Count, "
                          "Block Size, Data Content)")
+    one = lambda key: hexline(fields.get(key, "00"), 1)
     flag = lambda key: fields.get(key, "false").strip().lower() == "true"
     lock = (flag("Lock DSFID") | flag("Lock AFI") << 1 | flag("Lock EAS") << 2
             | flag("Lock PPL") << 3)
     out = ["# SLIX" if slix else "# ISO15693-3", "type iso15693",
-           f"uid {uid.hex(' ')}", f"dsfid {fields.get('DSFID', '00')}",
-           f"afi {fields.get('AFI', '00')}",
-           f"icref {fields.get('IC Reference', '00')}", f"blocksize {size:02x}",
+           f"uid {uid.hex(' ')}", f"dsfid {one('DSFID')}",
+           f"afi {one('AFI')}", f"icref {one('IC Reference')}",
+           f"blocksize {size:02x}",
            f"lock {lock:02x}"]
     out += [f"mem {data[i:i + 64].hex(' ')}" for i in range(0, count * size, 64)]
     out.append(f"security {security[:count].ljust(count, bytes(1)).hex(' ')}")
@@ -615,8 +629,8 @@ def describe_iso15693(fields, slix):
                 out.append(f"pwd-{name.lower()} "
                            f"{hexbytes(fields[f'Password {name}']).hex(' ')}")
         out.append(f"privacy {int(flag('Privacy Mode'))}")
-        out.append(f"protection {fields.get('Protection Pointer', '00')} "
-                   f"{fields.get('Protection Condition', '00')}")
+        out.append(f"protection {one('Protection Pointer')} "
+                   f"{one('Protection Condition')}")
         out.append("accept-all "
                    f"{int(fields.get('Capabilities') == 'AcceptAllPasswords')}")
     return "\n".join(out) + "\n"
@@ -892,7 +906,18 @@ def parse_nfc_text(text):
 
 
 def describe(fields):
-    """The card description for nfc_card.c."""
+    """The card description for nfc_card.c.  ValueError: what in the file is
+    not as it has to be"""
+    try:
+        return describe_card(fields)
+    except KeyError as e:
+        raise ValueError(f"the file has no `{e.args[0]}`") from None
+    except (OverflowError, IndexError, AttributeError, TypeError) as e:
+        raise ValueError("the file is damaged, or is not as a Flipper writes "
+                         f"one ({e})") from None
+
+
+def describe_card(fields):
     version = int(fields.get("Version", "4"))
     dev = fields.get("Device type", "")
     if dev in ("Mifare Classic",):
@@ -924,8 +949,8 @@ def describe(fields):
     atqa = hexbytes(fields["ATQA"])
     if version > LSB_ATQA_FORMAT_VERSION:
         atqa = atqa[::-1]                       # stored MSB first: swap back
-    out = [f"# {kind}", "type t2", f"uid {uid.hex(' ')}", f"atqa {atqa.hex(' ')}",
-           f"sak {fields.get('SAK', '00')}"]
+    out = [f"# {fe_text.shown(kind)}", "type t2", f"uid {uid.hex(' ')}",
+           f"atqa {atqa.hex(' ')}", f"sak {hexline(fields.get('SAK', '00'), 1)}"]
     if fields.get("Mifare version"):
         v = hexbytes(fields["Mifare version"])
         if any(v):
@@ -936,16 +961,19 @@ def describe(fields):
         if f"Counter {i}" in fields:
             out.append(f"counter{i} {int(fields[f'Counter {i}'], 0)}")
         if f"Tearing {i}" in fields:
-            out.append(f"tearing{i} {fields[f'Tearing {i}']}")
+            out.append(f"tearing{i} {hexline(fields[f'Tearing {i}'], 1)}")
     pages = int(fields.get("Pages total", "0"))
-    if not pages:
+    if pages <= 0:
         raise ValueError("no pages in the file")
+    if pages > T2_PAGES_MOST:
+        raise ValueError(f"Pages total is {pages}, and a tag has "
+                         f"{T2_PAGES_MOST} at most")
     if kind == "Mifare Ultralight C":
         # (its key is pages 44 to 47, as the firmware has it when it knew
         # the key; zeros in a dump that was read without one)
         out.append("ulc 1")
     for p in range(pages):
-        out.append(f"mem {fields.get(f'Page {p}', '00 00 00 00')}")
+        out.append(f"mem {hexline(fields.get(f'Page {p}', '00 00 00 00'), 4)}")
     return "\n".join(out) + "\n"
 
 
@@ -1013,15 +1041,29 @@ def blank_mfc(kind, uid):
 # ------------------------------------------------------------ Proxmark3 dumps
 
 def describe_pm3(path):
-    """The card description for a Proxmark3 client's JSON dump."""
-    d = json.loads(pathlib.Path(path).read_text())
+    """The card description for a Proxmark3 client's JSON dump.  ValueError:
+    it is none, or what in it is not as it has to be"""
+    try:
+        return describe_dump(path, json.loads(fe_text.read(path)))
+    except (KeyError, AttributeError, TypeError, IndexError, OverflowError,
+            RecursionError) as e:
+        raise ValueError(f"{path}: not a Proxmark3 dump, or a damaged one "
+                         f"({type(e).__name__}: {e})") from None
+
+
+def describe_dump(path, d):
     kind = d.get("FileType", "")
     card = d.get("Card", {})
     blocks = d.get("blocks", {})
     hexb = lambda v: bytes.fromhex(str(v).replace(" ", ""))
-    mem = [hexb(blocks[k]) for k in sorted(blocks, key=int)]
-    if not mem:
+    numbers = sorted(blocks, key=int)
+    if not numbers:
         raise ValueError(f"{path}: no blocks in the dump")
+    if [int(k) for k in numbers] != list(range(len(numbers))):
+        raise ValueError(f"{path}: blocks are missing in the dump")
+    size = 4 if kind == "mfu" else 16
+    mem = [bytes.fromhex(hexline(hexb(blocks[k]).hex(" "), size))
+           for k in numbers]
     uid = hexb(card.get("UID", ""))
     if kind in ("mfcard", "mfc v2", "mfc v3"):
         size = {20: "MINI", 64: "1K", 256: "4K"}.get(len(mem))
@@ -1029,9 +1071,10 @@ def describe_pm3(path):
             raise ValueError(f"{path}: {len(mem)} blocks: not a MIFARE Classic "
                              "Mini, 1K or 4K")
         atqa = hexb(card.get("ATQA", "0400" if size != "4K" else "0200"))
-        sak = card.get("SAK", {"MINI": "09", "1K": "08", "4K": "18"}[size])
+        sak = hexb(card.get("SAK", {"MINI": "09", "1K": "08", "4K": "18"}[size]))
         out = [f"# MIFARE Classic {size} (Proxmark3 dump)", "type mfc",
-               f"uid {uid.hex(' ')}", f"atqa {atqa.hex(' ')}", f"sak {sak.lower()}"]
+               f"uid {uid.hex(' ')}", f"atqa {atqa.hex(' ')}",
+               f"sak {sak[:1].hex()}"]
         out += [f"mem {b.hex(' ')}" for b in mem]
         return "\n".join(out) + "\n"
     if kind == "mfu":
@@ -1039,8 +1082,18 @@ def describe_pm3(path):
         name = {0x0F: "NTAG213", 0x11: "NTAG215", 0x13: "NTAG216"}.get(
             version[6] if len(version) == 8 and version[2] == 0x04 else None,
             "Mifare Ultralight")
+        if len(mem) > T2_PAGES_MOST:
+            raise ValueError(f"{path}: {len(mem)} pages, and a tag has "
+                             f"{T2_PAGES_MOST} at most")
+        # an Ultralight C has no version to give, and 44 pages that can be
+        # read; the client adds its key, pages 44 to 47, when it knew that
+        # (zeros in a dump without it, as in the firmware's own files)
+        ulc = not any(version) and 44 <= len(mem) <= 48
+        if ulc:
+            name = "Mifare Ultralight C"
+            mem += [bytes(4)] * (48 - len(mem))
         out = [f"# {name} (Proxmark3 dump)", "type t2", f"uid {uid.hex(' ')}",
-               "atqa 44 00", "sak 00"]
+               "atqa 44 00", "sak 00"] + (["ulc 1"] if ulc else [])
         if any(version):
             out.append(f"version {version.hex(' ')}")
         if card.get("Signature"):
@@ -1049,7 +1102,7 @@ def describe_pm3(path):
             if card.get(f"Counter{i}"):
                 out.append(f"counter{i} {int.from_bytes(hexb(card[f'Counter{i}']), 'little')}")
             if card.get(f"Tearing{i}"):
-                out.append(f"tearing{i} {card[f'Tearing{i}'].lower()}")
+                out.append(f"tearing{i} {hexb(card[f'Tearing{i}'])[:1].hex()}")
         out += [f"mem {b.hex(' ')}" for b in mem]
         return "\n".join(out) + "\n"
     raise ValueError(f"{path}: Proxmark3 FileType {kind!r} is not supported "
@@ -1095,7 +1148,9 @@ def nfc_file(desc):
            "Device type: NTAG/Ultralight", f"UID: {up(hexbytes(kv['uid']))}",
            f"ATQA: {up(atqa[::-1])}", f"SAK: {kv.get('sak', '00').upper()}",
            "Data format version: 2",
-           f"NTAG/Ultralight type: {T2_NAMES.get(pages, 'Mifare Ultralight')}",
+           "NTAG/Ultralight type: " + (
+               "Mifare Ultralight C" if kv.get("ulc") == "1" else
+               T2_NAMES.get(pages, "Mifare Ultralight")),
            f"Signature: {up(hexbytes(kv.get('signature', '00 ' * 32)))}",
            f"Mifare version: {up(hexbytes(kv.get('version', '00 ' * 8)))}"]
     for i in range(3):
