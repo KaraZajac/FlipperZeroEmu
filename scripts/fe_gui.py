@@ -271,8 +271,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.app_seen = None            # ... as it was at the last look
         self.recording = None           # a fe_record.Recording, while one runs
         self.recording_since = 0.0
-        self.sd_none = (session is not None and session.args.no_sd) or \
-            not (self.dir / "sd.img").exists()
+        self.sd_none = self.no_card()
         self.held = {}                  # held.json: what the commands held to it
         self.held_args = {}             # kind: the command's arguments
         self.switches = {}              # nfc field, rfid reader/noise, as set
@@ -931,6 +930,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def on_loaded(self, ok, why):
         name, self.loading = self.loading, None
+        self.sd_none = self.no_card()   # (the snapshot's run may have none)
         if ok:
             # what this window held to the Flipper before is of another
             # time: the snapshot has its own (held again by the load)
@@ -960,6 +960,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.a_pause.setChecked(bool(self.stopped))
         self.command("pause" if on else "continue", quiet=True)
 
+    def no_card(self):
+        """Its run has no microSD card, in the slot or out of it"""
+        return (self.session is not None and bool(self.session.args.no_sd)) \
+            or not (self.dir / "sd.img").exists()
+
     def is_live(self):
         """an emulator runs (and its monitor takes commands)"""
         return self.state in ("on", "busy")
@@ -974,12 +979,22 @@ class MainWindow(QtWidgets.QMainWindow):
             a.setEnabled(live)
         for m in self.live_menus:
             m.setEnabled(live)
+        # ... and those that need more than that: something to take away, a
+        # card to pull out
+        P = self.P
+        sd = None if self.sd_none else bool(P("/machine", "sd-card", True))
+        for a, there in (
+                (self.a_sd_out, sd is True), (self.a_sd_in, sd is False),
+                (self.a_nfc_away, P("/machine/nfc", "card")),
+                (self.a_rfid_away, P("/machine/rfid", "tag") or
+                 P("/machine/rfid", "t5577")),
+                (self.a_ibutton_away, P("/machine/ibutton", "key"))):
+            a.setEnabled(live and bool(there))
         owner = self.session is not None
         self.a_on.setVisible(owner)
         self.a_on.setEnabled(owner and self.state == "off")
         self.a_off.setEnabled(self.is_live() and (owner or not updating))
-        self.a_install.setEnabled(owner and not updating
-                                  and self.state in ("on", "off", "busy"))
+        self.a_install.setEnabled(self.can_install())
         self.menu_load.setEnabled(owner and not updating and not self.loading
                                   and self.state in ("on", "off"))
         again = self.recent("update")
@@ -1107,6 +1122,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.started_at = time.monotonic()
         self.started_by_us = True
         self.session.start(unplugged=cable != "computer", gauge=gauge or None)
+        self.sd_none = self.no_card()   # (one was made for it while it was off)
         self.qemu_up = True
         self.set_state("starting")
         self.log.add("Switched on.", "you")
@@ -1121,6 +1137,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.command("stop")
 
     def reboot(self):
+        if self.waits():
+            return
+
         def done(code, text):
             self.view.set_blank(False)
             if self.halted:
@@ -1129,7 +1148,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.command("reset", then=done)
 
     def combo_fired(self):
-        if self.view.pressed("left") and self.view.pressed("back"):
+        if self.view.pressed("left") and self.view.pressed("back") \
+                and not self.waits():
             self.resetting = True
             self.view.set_blank(True)       # held in reset while they are
 
@@ -1350,6 +1370,9 @@ class MainWindow(QtWidgets.QMainWindow):
             line1, line2, on = "", "", False
         elif bt.get("runs") == "nothing":
             line1, line2, on = "CPU2 has not started yet", "", False
+        elif bt.get("runs") == "hardfault":
+            line1, line2, on = "CPU2 has crashed", "until the Flipper starts " \
+                "again", False
         elif not bt.get("stack"):
             line1, line2, on = "No radio stack", "CPU2 runs its FUS alone", False
         elif bt.get("fus_operation", "none") != "none" or bt.get("runs") != "stack":
@@ -1384,6 +1407,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def refresh_tiles(self):
         t, P = self.tiles, self.P
         live = self.is_live()
+        can = live and not self.updating        # (update_actions())
         if live and self.props:
             attached = P("/machine/soc/usb", "attached")
             charger = P("/machine/charger", "usb")
@@ -1405,9 +1429,9 @@ class MainWindow(QtWidgets.QMainWindow):
                             "unplugged": "Unplugged"}[self.cable], line2,
                            {"computer": True, "charger": "warn",
                             "unplugged": False}[self.cable])
-        can = live or (self.session is not None and self.state == "off")
         t["usb"].set_primary("Unplug" if self.cable != "unplugged" else "Plug in",
-                             can)
+                             can or (self.session is not None
+                                     and self.state == "off"))
 
         # microSD
         inserted = P("/machine", "sd-card", True)
@@ -1423,9 +1447,7 @@ class MainWindow(QtWidgets.QMainWindow):
             t["sd"].set_state("In the slot" if sd else "Pulled out",
                               f"a {size} card (sd.img)" if size else "", sd)
         t["sd"].set_primary("Pull out" if sd else "Push in",
-                            live and sd is not None)
-        self.a_sd_out.setEnabled(live and sd is True)
-        self.a_sd_in.setEnabled(live and sd is False)
+                            can and sd is not None)
 
         # the battery
         g = self.gauge
@@ -1439,7 +1461,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                    True if soc > 20 else "warn")
         else:
             t["battery"].set_state("", "", False)
-        t["battery"].set_primary("Set…", live)
+        t["battery"].set_primary("Set…", can)
 
         # NFC
         card = P("/machine/nfc", "card", "")
@@ -1457,8 +1479,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                                     "No card held to it"),
                            "; ".join(b for b in bits if b) if live else "",
                            radio in ("field", "listen"))
-        t["nfc"].set_primary("Take away" if card else "Card…", live)
-        self.a_nfc_away.setEnabled(live and bool(card))
+        t["nfc"].set_primary("Take away" if card else "Card…", can)
         self.a_nfc_field.setChecked(bool(P("/machine/nfc", "field")))
 
         # RFID
@@ -1485,8 +1506,7 @@ class MainWindow(QtWidgets.QMainWindow):
                                      else "No tag held to it"),
                             "; ".join(bits) if live else "",
                             bool(field) and field != "off")
-        t["rfid"].set_primary("Take away" if tag or t5577 else "Tag…", live)
-        self.a_rfid_away.setEnabled(live and bool(tag or t5577))
+        t["rfid"].set_primary("Take away" if tag or t5577 else "Tag…", can)
         self.a_rfid_reader.setChecked(bool(reader))
         self.a_rfid_noise.setChecked(bool(noise))
 
@@ -1499,8 +1519,7 @@ class MainWindow(QtWidgets.QMainWindow):
         t["ibutton"].set_state((self.held.get("ibutton") or "a key") if key
                                else "No key on its contact", "; ".join(bits),
                                bool(key) or bool(P("/machine/ibutton", "reader")))
-        t["ibutton"].set_primary("Take away" if key else "Key…", live)
-        self.a_ibutton_away.setEnabled(live and bool(key))
+        t["ibutton"].set_primary("Take away" if key else "Key…", can)
 
         # infrared
         tx = P("/machine/ir", "tx", "")
@@ -1509,7 +1528,7 @@ class MainWindow(QtWidgets.QMainWindow):
                           f"you sent: {self.ir_label()}" if self.last_ir else
                           "point a remote at it",
                           time.monotonic() - self.ir_at < 2)
-        t["ir"].set_primary("Send…", live)
+        t["ir"].set_primary("Send…", can)
 
         # Sub-GHz
         f = radio_fields(P("/machine/subghz", "radio", ""))
@@ -1528,7 +1547,7 @@ class MainWindow(QtWidgets.QMainWindow):
             line2 = ""
         t["subghz"].set_state(line1 if live else "", line2,
                               st in ("rx", "tx", "fstxon"))
-        t["subghz"].set_primary("Send…", live)
+        t["subghz"].set_primary("Send…", can)
         self.update_actions()
         self.refresh_ble(live)          # (after the live actions are set)
 
@@ -1541,6 +1560,11 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------ commands
 
     def command(self, *args, then=None, quiet=False, limit=None):
+        """A command of the launcher's (W.Runner).  While the updater works,
+        one that was asked for here is not taken: it would act when that is
+        over, minutes later"""
+        if not quiet and args[0] != "update" and self.waits():
+            return
         self.runner.run(*args, then=then, quiet=quiet, limit=limit)
 
     def on_failed(self, text):
@@ -1686,6 +1710,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log.add("Its CLI is on USB: plug it into a computer first.",
                          "error")
             return
+        if self.waits():
+            return
         self.log.add(f"> {line}", "you")
         self.runner.run("cli", "--timeout", "10", "--", line, quiet=True,
                         then=lambda code, text: self.log.add(
@@ -1725,12 +1751,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.hold(kind, [path])
 
     def hold(self, kind, args):
-        self.held_args[kind] = list(args)
-        self.command(kind, *args, then=lambda c, t: self.tiles_due.start())
+        def done(code, text):
+            if not code:                # (held again when it is switched on)
+                self.held_args[kind] = None if args == ["none"] else list(args)
+            self.tiles_due.start()
+        self.command(kind, *args, then=done)
 
     def take_away(self, kind):
-        self.held_args[kind] = None
-        self.command(kind, "none", then=lambda c, t: self.tiles_due.start())
+        self.hold(kind, ["none"])
 
     def primary_hold(self, kind):
         held ={"nfc": self.P("/machine/nfc", "card"),
@@ -1763,11 +1791,14 @@ class MainWindow(QtWidgets.QMainWindow):
     def set_switch(self, kind, option, on):
         args = [option, "on" if on else "off"]
         defaults = {"--field": False, "--reader": True, "--noise": True}
-        if on == defaults[option]:
-            self.switches.pop((kind, option), None)
-        else:
-            self.switches[(kind, option)] = args
-        self.command(kind, *args)
+
+        def done(code, text):
+            if not code:                # (and so again when switched on)
+                self.switches.pop((kind, option), None)
+                if on != defaults[option]:
+                    self.switches[(kind, option)] = args
+            self.tiles_due.start()
+        self.command(kind, *args, then=done)
 
     def reader(self, kind, mode=None):
         self.readers[kind] = self.P(f"/machine/{kind}", "tx", "")
@@ -1849,9 +1880,14 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def open_remote(self, path):
         path = os.path.abspath(path)
-        w = self.remotes.get(path)
+        w, stamp = self.remotes.get(path), self.stamp(path)
+        if w is not None and w.stamp != stamp:  # (edited since)
+            w.close()
+            w.deleteLater()
+            w = None
         if w is None:
             w = W.RemoteWindow(path, self)
+            w.stamp = stamp
             w.send.connect(lambda p, n: self.send_ir([p, n]) if self.is_live()
                            else self.statusBar().showMessage(
                                "It is not running", 4000))
@@ -1972,15 +2008,27 @@ class MainWindow(QtWidgets.QMainWindow):
             self.settings.set("dir/firmware", os.path.dirname(path))
             self.install(path)
 
+    def can_install(self):
+        """Its flash can be programmed: it is this window's own, and nothing
+        else is being done to it"""
+        return (self.session is not None and not self.updating
+                and not self.loading and not self.installing
+                and self.state in ("on", "off", "busy"))
+
     def install(self, path, ask=True):
-        if not self.session:
+        if not self.can_install():
+            if self.session:
+                self.on_failed(f"{short(path)}: not installed: "
+                               + ("a snapshot is being loaded" if self.loading
+                                  else "its updater works" if self.updating
+                                  else f"it is {self.state_label.text()}"))
             return
         ok = not ask or QtWidgets.QMessageBox.question(
             self, "Install firmware",
             f"Install {short(path)} on {self.name}?\n\nIt is switched off, "
             "its flash programmed, and it is switched on again. The files on "
             "its microSD card stay.") == QtWidgets.QMessageBox.Yes
-        if not ok:
+        if not ok or not self.can_install():    # (it was asked meanwhile)
             return
         self.installing = path
         if self.state == "off":
@@ -2043,7 +2091,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.remember("update", path)
         self.updating = path
         self.show_state()
-        self.update_actions()
+        self.refresh_tiles()            # (the menus' actions with them)
         self.statusBar().showMessage(
             f"Updating with {short(path)}: its screen shows how far it is")
         # a crash that its screen says now is still on it when the updater
@@ -2059,7 +2107,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def update_done(self, code, text):
         self.updating = None
         self.show_state()
-        self.update_actions()
+        self.refresh_tiles()
         lines = text.splitlines()
         if code:
             self.show_log()             # what the launcher said of it
@@ -2125,8 +2173,7 @@ class MainWindow(QtWidgets.QMainWindow):
         lower = path.lower()
         can_update = (lower.endswith(PACKAGES) and self.is_live()
                       and not self.updating)
-        can_install = (self.session is not None and not self.updating
-                       and not lower.endswith(".fuf"))
+        can_install = self.can_install() and not lower.endswith(".fuf")
         if can_update and can_install:
             how = self.ask_how(path)
             if how == "update":
@@ -2139,6 +2186,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.install(path)
         elif self.updating:
             self.on_failed(f"{short(path)}: its updater works already")
+        elif self.session is not None and not lower.endswith(".fuf"):
+            self.install(path)          # (which says why not)
         elif lower.endswith(PACKAGES):
             self.on_failed(f"{short(path)}: it is the firmware that updates "
                            "itself, and no Flipper runs here just now")
@@ -2304,6 +2353,8 @@ class MainWindow(QtWidgets.QMainWindow):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
             self, "Save a picture", start, "PNG (*.png)")
         if path:
+            if not os.path.splitext(path)[1]:
+                path += ".png"
             self.settings.set("dir/shots", os.path.dirname(path))
             if image.save(path):
                 self.statusBar().showMessage(f"Saved {path}", 5000)
@@ -2335,6 +2386,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self, f"Save the recording ({rec.seconds():.0f} s)", start,
             "GIF (*.gif)")
         if path:
+            if not os.path.splitext(path)[1]:
+                path += ".gif"
             self.settings.set("dir/shots", os.path.dirname(path))
             self.save_recording(rec, path)
         else:

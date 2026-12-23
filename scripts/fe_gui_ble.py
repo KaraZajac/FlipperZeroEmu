@@ -104,6 +104,16 @@ class Phone(QtCore.QObject):
                     fe_ble.PairingFailed, fe_ble.EncryptionFailed) as e:
                 self.said.emit(f"Bluetooth: {e}", "error")
                 self._drop()
+            except (KeyError, RuntimeError) as e:
+                # a service that this firmware has not, or an RPC request
+                # that it refused: the connection is as good as before
+                self.rpc = None
+                self.said.emit(f"Bluetooth: {e.args[0] if e.args else e!r}",
+                               "error")
+            except Exception as e:      # noqa: BLE001  (an answer that is
+                # none: said, and this thread is there for the next request)
+                self.said.emit(f"Bluetooth: {type(e).__name__}: {e}", "error")
+                self._drop()
             finally:
                 if job:
                     self.busy = False

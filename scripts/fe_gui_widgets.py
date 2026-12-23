@@ -145,7 +145,8 @@ class Runner(QtCore.QObject):
         p.deleteLater()
         if then:
             then(code, "\n".join(lines))
-        self._next()
+        if not self.proc:               # (what it was for may have asked for
+            self._next()                # a command, and that has begun)
 
     def _error(self, p, args, then, err):
         if err == QtCore.QProcess.FailedToStart and p is self.proc:
@@ -154,7 +155,8 @@ class Runner(QtCore.QObject):
             self.proc = None
             if then:
                 then(-1, "")
-            self._next()
+            if not self.proc:
+                self._next()
 
     def _too_long(self):
         if self.proc:
@@ -240,6 +242,7 @@ class Elided(QtWidgets.QLabel):
     def __init__(self, small=False, parent=None):
         super().__init__(parent)
         self.full = ""
+        self.setTextFormat(Qt.PlainText)        # (it has names of files)
         self.setSizePolicy(QtWidgets.QSizePolicy.Ignored,
                            QtWidgets.QSizePolicy.Preferred)
         self.setMinimumWidth(40)
@@ -681,21 +684,9 @@ class TextDialog(Form):
 
 def ir_signals(path):
     """The signals of a Flipper .ir file: [(name, what it is)]"""
-    sigs, cur = [], None
-    with open(path, errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            key, _, value = line.partition(":")
-            key, value = key.strip().lower(), value.strip()
-            if key == "name":
-                cur = {"name": value}
-                sigs.append(cur)
-            elif cur is not None:
-                cur[key] = value
+    import fe_ir
     out = []
-    for s in sigs:
+    for s in fe_ir.signals(path):
         if s.get("type") == "parsed":
             out.append((s["name"], f"{s.get('protocol', '?')}, address "
                         f"{s.get('address', '?')}, command {s.get('command', '?')}"))
@@ -729,7 +720,7 @@ class RemoteWindow(QtWidgets.QWidget):
         box.addLayout(grid)
         seen = set()
         for i, (name, what) in enumerate(sigs):
-            b = QtWidgets.QPushButton(name)
+            b = QtWidgets.QPushButton(name.replace("&", "&&"))
             b.setToolTip(what + (" (a second signal of this name: the first "
                                  "is sent)" if name in seen else ""))
             b.setAutoDefault(False)

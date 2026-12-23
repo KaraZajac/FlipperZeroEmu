@@ -1103,11 +1103,191 @@ def old_python(L, work):
           "later reads", not found, found)
 
 
+# ----------------------------------------------------------------- the window
+
+COMMAND = """import os, sys, time
+words = sys.argv[3:]
+with open(os.path.join(os.path.dirname(sys.argv[0]), "commands"), "a") as f:
+    f.write(f"begin {' '.join(words)}\\n")
+    f.flush()
+    time.sleep(0.15)
+    f.write(f"end {' '.join(words)}\\n")
+sys.exit("no such file" if "bad.nfc" in words else 0)
+"""
+
+
+def window(L, work):
+    """The window, off the screen, with no emulator behind it and a launcher
+    that only notes what it is asked"""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    try:
+        from PySide6 import QtCore, QtGui, QtWidgets
+    except ImportError:
+        print("  (no PySide6 here: the window's checks are left out)")
+        return
+    import fe_gui
+    import fe_gui_ble
+    import fe_gui_widgets
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    home = work / "window"
+    home.mkdir()
+    program, notes = home / "launcher.py", home / "commands"
+    program.write_text(COMMAND)
+
+    def spin(until, seconds=20.0):
+        end = time.monotonic() + seconds
+        while not until() and time.monotonic() < end:
+            app.processEvents(QtCore.QEventLoop.AllEvents, 50)
+        return until()
+
+    def noted():
+        return notes.read_text().splitlines() if notes.exists() else []
+
+    # the commands, one at a time
+    runner, came = fe_gui_widgets.Runner(program, "x"), []
+
+    def first(code, text):
+        came.append("one")
+        runner.run("two", then=lambda c, t: came.append("two"))
+    runner.run("one", then=first)
+    runner.run("three", then=lambda c, t: came.append("three"))
+    spin(lambda: len(came) == 3, 10.0)
+    check("a command that is asked for as another is done: one at a time, and "
+          "each has its answer",
+          sorted(came) == ["one", "three", "two"] and
+          [s.split()[0] for s in noted()] == ["begin", "end"] * 3,
+          f"{came} {noted()}")
+
+    dev = new_device(L, "window", sd=b"card")
+    stops = []
+    session = types.SimpleNamespace(
+        args=argparse.Namespace(no_sd=False), proc=None, snapshot=None,
+        poll=lambda: None, stop=lambda: stops.append(1), tidy=lambda: None)
+    win = fe_gui.MainWindow("window", dev.dir, program, session, scale=1,
+                            settings=fe_gui.Settings(home / "settings.json"))
+    try:
+        win.poll.stop()
+        win.set_state("on")
+        notes.unlink()
+        yes = QtWidgets.QMessageBox.Yes
+        with instead(QtWidgets.QMessageBox, question=lambda *a, **k: yes):
+            # while its updater works
+            def on():
+                return [k for k in ("sd", "battery", "nfc", "rfid", "ibutton",
+                                    "ir", "subghz", "usb")
+                        if win.tiles[k].primary.isEnabled()]
+            before = on()
+            with instead(win.runner, run=lambda *a, **k: None):
+                win.update_with("x.tgz", remember=False)
+            during = on()
+            with instead(win.view, pressed=lambda key: True):
+                win.combo_fired()
+            win.reboot()
+            win.hold("nfc", ["x.nfc"])
+            win.start_app(str(home / "x.fap"), remember=False)
+            app.processEvents()
+            check("while the updater works, the bench's buttons, Left + Back, a "
+                  "drop: none is kept to act when that is over",
+                  not during and not win.resetting and not win.runner.busy()
+                  and not win.runner.queue and not noted(),
+                  f"{during} {win.resetting} {win.runner.queue} {noted()}")
+            win.update_done(0, "updated in 80 s: it runs 1.5.1")
+            check("... and they are back once it is done",
+                  len(before) == 8 and on() == before, f"{before} {on()}")
+            win.halt_timer.stop()
+            # while a snapshot is loaded
+            win.loading = "a snapshot"
+            win.set_state("loading")
+            win.dropped_firmware(str(home / "x.dfu"))
+            win.install(str(home / "x.dfu"))
+            check("a firmware dropped on the window while a snapshot loads: not "
+                  "taken, now or later", not stops and win.installing is None and
+                  not noted(), f"{stops} {win.installing}")
+        session.args.no_sd = True
+        with instead(win.link, start=lambda: None):
+            win.on_loaded(True, "")
+            none = win.sd_none
+            session.args.no_sd = False
+            win.loading = "another"
+            win.on_loaded(True, "")
+        check("a snapshot of a run without a card, and one with: the window "
+              "knows, after each", none and not win.sd_none,
+              (none, win.sd_none))
+
+        win.set_state("on")
+        win.props[("/machine", "sd-card")] = True
+        win.refresh_tiles()
+        win.update_actions()
+        have = {n: getattr(win, n).isEnabled() for n in (
+            "a_sd_in", "a_sd_out", "a_nfc_away", "a_rfid_away",
+            "a_ibutton_away")}
+        check("the menus offer what can be done: no card to push in that is in, "
+              "nothing to take away that is not there",
+              have == {"a_sd_in": False, "a_sd_out": True, "a_nfc_away": False,
+                       "a_rfid_away": False, "a_ibutton_away": False}, have)
+        for name in ("bad.nfc", "good.nfc"):
+            win.hold("nfc", [name])
+            spin(lambda: not win.runner.busy())
+            kept = win.held_args.get("nfc")
+            check(f"a card that is {'not ' if name[0] == 'b' else ''}taken "
+                  f"({name}) is {'not ' if name[0] == 'b' else ''}held again "
+                  "when the Flipper is switched on",
+                  kept == (None if name[0] == "b" else [name]), kept)
+
+        win.props[("/machine/soc/ipcc", "ble")] = json.dumps(
+            {"runs": "hardfault", "stack": "1.20.0"})
+        win.refresh_tiles()
+        says = win.tiles["bluetooth"].line1.full
+        check("CPU2 after a crash: the Bluetooth tile says so",
+              "crashed" in says, says)
+
+        picture = QtGui.QImage(8, 8, QtGui.QImage.Format_RGB32)
+        picture.fill(0)
+        with instead(QtWidgets.QFileDialog, getSaveFileName=lambda *a, **k: (
+                str(home / "picture"), "")):
+            win.save_image(picture, "screen")
+        check("a picture saved under a name without .png is one",
+              (home / "picture.png").exists(), sorted(os.listdir(home)))
+
+        remote = home / "tv.ir"
+
+        def buttons(names):
+            remote.write_text("Filetype: IR signals file\nVersion: 1\n" + "".join(
+                f"name: {n}\ntype: raw\ndata: 500 500\n" for n in names))
+            win.open_remote(str(remote))
+            return [b.text() for b in win.remotes[str(remote)].findChildren(
+                QtWidgets.QPushButton)]
+        shown = [buttons(["On & off"]), buttons(["Up", "Down"])]
+        check("a remote that was edited shows its new buttons when it is opened "
+              "again", shown == [["On && off"], ["Up", "Down"]], shown)
+    finally:
+        win.closing = True              # (no emulator to stop)
+        win.phone.close()
+        win.close()
+
+    phone, told = fe_gui_ble.Phone(home / "none.sock", home / "bonds.json"), []
+    phone.said.connect(lambda text, kind: told.append(text),
+                       QtCore.Qt.DirectConnection)
+    errors = [KeyError("no characteristic 1234"), RuntimeError("RPC status 3"),
+              ValueError("half a message")]
+    for e in errors:
+        def ping(e=e):
+            raise e
+        phone._ping = ping
+        phone.ping()
+        spin(lambda: len(told) > errors.index(e), 5.0)
+    check("the window's phone, after an answer that is none or a service that "
+          "is not there: said, and it is there for the next request",
+          len(told) == 3 and "no characteristic 1234" in told[0] and
+          "RPC status 3" in told[1] and "half a message" in told[2], told)
+    phone.close()
+
+
 PARTS = {"firmware": firmware, "cards": cards, "undo": undo, "copies": copies,
          "stop": stop, "pins": pins, "monitor": talking, "signals": signals,
          "port": port, "slot": slot, "update": update, "apps": apps,
          "back": back, "remotes": remotes, "nfc": nfc, "keys": keys,
-         "recordings": recordings, "python": old_python}
+         "recordings": recordings, "python": old_python, "window": window}
 
 
 def main():
