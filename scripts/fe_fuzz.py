@@ -39,6 +39,8 @@ import socket
 import threading
 import time
 
+import fe_monitor
+
 CRASH = re.compile(rb"\[CRASH\][^\r\n]*|furi_check failed[^\r\n]*|"
                    rb"HardFault[^\r\n]*|Kernel is Dead[^\r\n]*")
 INTERESTING = (0, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 100, 127, 128,
@@ -218,6 +220,15 @@ class Pulses(Target):
     def play(self, p):
         raise NotImplementedError
 
+    def put(self, what, text):
+        """A signal to the emulator; one that is longer than a line of its
+        monitor from a file"""
+        if len(f"qom-set {what} {text}") > fe_monitor.LINE_MOST:
+            path = self.env.dir / "fuzz-air.txt"
+            path.write_text(text + "\n")
+            text = f"file:{path}"
+        return self.env.mon(f"qom-set {what} {text}")
+
     def open(self):
         super().open()
         self.listen()
@@ -264,9 +275,8 @@ class SubGhz(Pulses):
         self.cli.buf = b""
 
     def play(self, p):
-        return self.env.mon(f"qom-set /machine/subghz rx @{self.freq},"
-                            + ",".join(f"{'-' if i % 2 else '+'}{x}"
-                                       for i, x in enumerate(p)))
+        return self.put("/machine/subghz rx", f"@{self.freq}," + ",".join(
+            f"{'-' if i % 2 else '+'}{x}" for i, x in enumerate(p)))
 
     def seeds(self):
         out = [pwm(390, 24, 0x95D5D4, sync=(1, 30), repeats=3),     # Princeton
@@ -299,7 +309,7 @@ class Ir(Pulses):
         self.cli.buf = b""
 
     def play(self, p):
-        return self.env.mon("qom-set /machine/ir rx " + ",".join(map(str, p)))
+        return self.put("/machine/ir rx", ",".join(map(str, p)))
 
     def seeds(self):
         import fe_ir
@@ -442,8 +452,9 @@ class Rpc(Target):
             if not synced:
                 self.stuck += 1
                 self.cli.close()
-                self.cli = self.env.open_cli()
+                self.cli = None         # (none, if it does not open again)
                 self.session = False
+                self.cli = self.env.open_cli()
 
     def listen(self, most, quiet_for, until=None):
         """Its answers, until it is quiet (or `until` came, or `most`
@@ -972,15 +983,16 @@ class Fuzzer:
             self.target.feed(data)
         except Lost as e:
             lost = e
+        except (SystemExit, OSError) as e:
+            # its serial port, or the emulator's monitor, in the middle of
+            # it: as a rule the firmware has just crashed
+            lost = Lost(str(e) or type(e).__name__)
         bad = self.crashed(lost)
         if bad:
             self.record(*bad)
             self.target.close()
-            if not self.env.recover():
-                raise Lost("the firmware did not come back after it")
+            self.again()
             self.restarts += 1
-            self.env.log_new()
-            self.target.open()
             self.env.news()                     # (its start is nothing new)
             return False
         new = self.env.news()
@@ -988,6 +1000,21 @@ class Fuzzer:
             self.guided = False
             return False
         return new > 0
+
+    def again(self, tries=3):
+        """The target open again, once the firmware is back"""
+        why = ""
+        for _ in range(tries):          # (its CLI is there, and may go again)
+            if not self.env.recover():
+                raise Lost("the firmware did not come back after it")
+            self.env.log_new()
+            try:
+                self.target.open()
+                return
+            except (SystemExit, OSError, Lost) as e:
+                why = str(e)
+                self.target.close()
+        raise Lost(f"the firmware is back after it, and its CLI is not: {why}")
 
     def leave(self):
         """The target is closed, and the firmware looked at once more: what
@@ -1022,7 +1049,10 @@ class Fuzzer:
         self.settle()
         start = shown = time.time()
         for data in (inputs if inputs is not None else self.target.seeds()):
-            if self.one(data) or not self.corpus:
+            bad = self.crashes + self.hangs
+            # (without coverage every seed is one to begin from)
+            if self.one(data) or not self.corpus or (
+                    not self.guided and self.crashes + self.hangs == bad):
                 self.keep(data)
         if inputs is not None:
             self.leave()

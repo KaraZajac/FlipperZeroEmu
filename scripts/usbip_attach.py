@@ -33,7 +33,10 @@ def attached_ports():
         with open(os.path.join(base, "status")) as f:
             for line in f.read().splitlines()[1:]:
                 cols = line.split()
-                if len(cols) >= 3 and cols[2] == "006":      # VDEV_ST_USED
+                # VDEV_ST_NOTASSIGNED: attached, and Linux has given it no
+                # address yet (so it is right after attach_vhci());
+                # VDEV_ST_USED: it has one
+                if len(cols) >= 3 and cols[2] in ("005", "006"):
                     ports.append((os.path.join(base, "detach"), int(cols[1])))
     return ports
 

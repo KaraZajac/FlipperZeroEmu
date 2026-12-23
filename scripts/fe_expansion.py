@@ -118,7 +118,8 @@ class Module:
 
     def _frame(self, seconds, must=True):
         """The Flipper's next frame.  When none comes in that time: Lost, or
-        None if it need not come (a frame that has begun is waited for)."""
+        None if it need not come.  (One that has begun by then has the time
+        of an answer for its rest.)"""
         end = time.monotonic() + seconds
         while True:
             if self.buffer:
@@ -137,8 +138,12 @@ class Module:
                     return data
             left = end - time.monotonic()
             if left <= 0:
-                if not must and not self.buffer:
-                    return None
+                if not must:
+                    if not self.buffer:
+                        return None
+                    must, seconds = True, self.patience
+                    end = time.monotonic() + seconds
+                    continue
                 raise Lost(f"nothing came from the Flipper in {seconds:g} s"
                            + (f" after the start of a frame "
                               f"({self.buffer.hex(' ')})" if self.buffer

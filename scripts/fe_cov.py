@@ -207,7 +207,9 @@ def readelf():
     return None
 
 
-ROW = re.compile(r"(\S+)\s+(\d+|-)\s+0x([0-9a-f]+)(?:\s+\d+)?(?:\s+x)?\s*$")
+# (the address 0, an app's first, has no 0x)
+ROW = re.compile(r"(\S+)\s+(\d+|-)\s+(?:0x([0-9a-f]+)|0)(?:\s+\d+)?(?:\s+x)?"
+                 r"\s*$")
 
 
 def lines_of(elf, tool=None):
@@ -261,7 +263,7 @@ def lines_of(elf, tool=None):
         hit = ROW.match(text)
         if not hit:
             continue
-        name, line, addr = hit.group(1), hit.group(2), int(hit.group(3), 16)
+        name, line, addr = hit.group(1), hit.group(2), int(hit.group(3) or "0", 16)
         if line == "-":
             close(addr)
             continue

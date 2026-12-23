@@ -232,11 +232,14 @@ class Drive:
 
     # ---- SCSI
     def good(self, what, cdb, data_in=0, data_out=b""):
-        """A command that has to succeed -> its data; Refused with the
-        drive's sense otherwise"""
-        result, got, _ = self.command(cdb, data_in, data_out)
+        """A command that has to succeed -> its data (which may be less than
+        was asked for); Refused with the drive's sense otherwise"""
+        result, got, left = self.command(cdb, data_in, data_out)
         if result != GOOD:
             raise Refused(what, self.sense())
+        if data_out and left:
+            raise IOError(f"{what}: the drive took {len(data_out) - left} of "
+                          f"{len(data_out)} bytes")
         return got
 
     def sense(self):
@@ -278,6 +281,9 @@ class Drive:
     def capacity(self):
         """READ CAPACITY(10) -> (blocks, bytes in a block)"""
         d = self.good("READ CAPACITY", bytes([0x25] + [0] * 9), 8)
+        if len(d) < 8 or not any(d[4:8]):
+            raise IOError("the drive does not say how large it is "
+                          f"({d.hex(' ') or 'nothing'})")
         last, size = struct.unpack(">II", d[:8])
         self.blocks, self.block = last + 1, size
         return self.blocks, self.block
@@ -285,9 +291,13 @@ class Drive:
     def read(self, lba, count):
         if self.block is None:
             self.capacity()
-        return self.good(f"a READ(10) of block {lba}",
-                         struct.pack(">BBIBHB", 0x28, 0, lba, 0, count, 0),
-                         count * self.block)
+        what, size = f"a READ(10) of block {lba}", count * self.block
+        data = self.good(what, struct.pack(">BBIBHB", 0x28, 0, lba, 0, count, 0),
+                         size)
+        if len(data) != size:           # (what comes after it would be in the
+            # wrong place of the image)
+            raise IOError(f"{what}: the drive sent {len(data)} of {size} bytes")
+        return data
 
     def write(self, lba, data):
         if self.block is None:

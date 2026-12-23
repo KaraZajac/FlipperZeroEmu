@@ -1103,6 +1103,149 @@ def old_python(L, work):
           "later reads", not found, found)
 
 
+# ------------------------------------------------------------ the other tools
+
+def fuzz(L, work):
+    """The fuzzer, on a firmware that is a stand-in"""
+    import fe_fuzz
+    import fe_monitor
+    out = work / "fuzz"
+    told, tries = [], []
+
+    class Port:
+        """A CLI where an RPC session starts, and says nothing more"""
+        buf = b""
+
+        def write(self, data):
+            if b"start_rpc_session" in data:
+                self.buf = b"\r\n"
+
+        def _fill(self, timeout):
+            time.sleep(min(timeout, 0.01))
+
+        def close(self):
+            pass
+
+    def open_cli():
+        tries.append(1)
+        if len(tries) in (2, 3):        # (its USB is gone, twice)
+            raise [SystemExit("no CLI: it has crashed"),
+                   ConnectionError("closed")][len(tries) - 2]
+        return Port()
+    env = types.SimpleNamespace(
+        log_new=lambda: b"", fault=lambda: None, news=lambda forget=False: None,
+        halted=lambda: None, say=told.append, recover=lambda: True,
+        open_cli=open_cli, close_app=lambda cli: None, dir=work,
+        mon=lambda line: told.append(line) or "")
+    f = fe_fuzz.Fuzzer(fe_fuzz.Rpc(env, {}), env, out, 1)
+    got, _ = said(f.run, inputs=[b"\x05hello"])
+    kept = list((out / "crashes").glob("*/input.bin"))
+    check("the fuzzer, when the firmware's serial port goes with an input: "
+          "the input is kept, and the run goes on",
+          got is None and f.hangs == 1 and len(kept) == 1 and
+          kept[0].read_bytes() == b"\x05hello", f"{got!r} {told} {tries}")
+
+    class Quiet(fe_fuzz.Target):
+        name = "quiet"
+
+        def seeds(self):
+            return [b"a", b"bb", b"ccc"]
+
+        def open(self):
+            pass
+
+        def feed(self, data):
+            pass
+    f = fe_fuzz.Fuzzer(Quiet(env, {}), env, work / "fuzz2", 1)
+    with instead(f, settle=lambda: setattr(f, "guided", False)):
+        said(f.run, runs=3)
+    check("... and without coverage it begins from each of its seeds, not "
+          "from the first alone", f.corpus == [b"a", b"bb", b"ccc"], f.corpus)
+    told.clear()
+    air = fe_fuzz.Ir(env, {})
+    air.play([500] * 2000)
+    air.play([500] * 20)
+    check("... and a long signal goes to the emulator from a file",
+          told[0] == f"qom-set /machine/ir rx file:{work / 'fuzz-air.txt'}" and
+          (work / "fuzz-air.txt").read_text().count("500") == 2000 and
+          told[1].endswith("rx " + ",".join(["500"] * 20)) and
+          all(len(t) <= fe_monitor.LINE_MOST for t in told), told[:1])
+
+
+def tools(L, work):
+    import fe_cov
+    import fe_expansion as x
+    import fe_msc
+    import fe_usbip
+    import usbip_attach
+
+    def module(*pieces):
+        pieces = list(pieces)
+
+        def receive(seconds):
+            time.sleep(min(seconds, 0.01))
+            return pieces.pop(0) if pieces else b""
+        return x.Module(lambda data: None, receive, patience=0.2)
+    beat = x.frame(x.HEARTBEAT)
+    got = [said(m._frame, 0.02, must=False)[0] for m in (
+        module(beat[:1], b"", b"", b"", b"", beat[1:]), module(),
+        module(beat[:1]))]
+    check("a frame of the Flipper's that has begun as the time is up is waited "
+          "for; none is none; a half is said",
+          got[0] == beat and got[1] is None and isinstance(got[2], x.Lost), got)
+
+    class Short(fe_msc.Drive):
+        """A drive that gives, or takes, half of a transfer, and says GOOD"""
+
+        def __init__(self, half=True):
+            self.block, self.half = 512, half
+
+        def command(self, cdb, data_in=0, data_out=b""):
+            n = (data_in or len(data_out)) // (2 if self.half else 1)
+            return fe_msc.GOOD, bytes(n) if data_in else b"", \
+                (data_in or len(data_out)) - n
+    got = [said(d.read, 0, 4)[0] for d in (Short(), Short(False))] + [
+        said(d.write, 0, bytes(2048))[0] for d in (Short(), Short(False))]
+    check("a USB drive that sends or takes a part of the blocks: said, and no "
+          "image with a hole in it",
+          isinstance(got[0], OSError) and "1024 of 2048" in str(got[0]) and
+          got[1] == bytes(2048) and isinstance(got[2], OSError) and
+          got[3] is None, [repr(g)[:80] for g in got])
+    size = said(Short().capacity)[0]
+    check("... and one that does not say its size", isinstance(size, OSError),
+          size)
+
+    vhci = work / "vhci_hcd.0"
+    vhci.mkdir()
+    (vhci / "status").write_text(
+        "hub port sta spd dev      sockfd local_busid\n" + "".join(
+            f"hs  {i:04} {state} 002 00010002 000003 0-0\n"
+            for i, state in enumerate(("004", "005", "006", "007"))))
+    with instead(fe_usbip, _vhci_paths=lambda: [str(vhci)]):
+        ports = [port for _, port in usbip_attach.attached_ports()]
+    check("USB/IP's --watch: a device that Linux has not given its address yet "
+          "is attached too", ports == [1, 2], ports)
+
+    cc = shutil.which("arm-none-eabi-gcc") or shutil.which("gcc")
+    if not cc or not fe_cov.readelf():
+        print("  (no gcc here: the line table's check is left out)")
+        return
+    (work / "a.c").write_text("int first(int a)\n{\n    return a * 7;\n}\n")
+    subprocess.run([cc, "-g", "-Os", "-c", "a.c", "-o", "a.o"], cwd=work,
+                   check=True)
+    text = subprocess.run([fe_cov.readelf(), "--debug-dump=decodedline", "-W",
+                           str(work / "a.o")], capture_output=True,
+                          text=True).stdout
+    size = subprocess.run([fe_cov.readelf(), "-S", "-W", str(work / "a.o")],
+                          capture_output=True, text=True).stdout
+    size = int(size.split(" .text ")[1].split()[3], 16)
+    elf = types.SimpleNamespace(path=work / "a.o",
+                                code=lambda: [("", ".text", 0, size)])
+    rows = fe_cov.lines_of(elf)
+    check("an app's line table begins at its first byte, which is address 0",
+          rows and min(r[0] for r in rows) == 0, f"{rows}\n{text}")
+
+
 # ----------------------------------------------------------------- the window
 
 COMMAND = """import os, sys, time
@@ -1287,7 +1430,8 @@ PARTS = {"firmware": firmware, "cards": cards, "undo": undo, "copies": copies,
          "stop": stop, "pins": pins, "monitor": talking, "signals": signals,
          "port": port, "slot": slot, "update": update, "apps": apps,
          "back": back, "remotes": remotes, "nfc": nfc, "keys": keys,
-         "recordings": recordings, "python": old_python, "window": window}
+         "recordings": recordings, "python": old_python, "fuzz": fuzz,
+         "tools": tools, "window": window}
 
 
 def main():
