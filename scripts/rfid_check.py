@@ -79,7 +79,7 @@ def emulate_in_app(mon, cli, name, data):
 
 
 def emulate_check(mon, cli, name, data):
-    before = mon.cmd("qom-get /machine/rfid tx")
+    before = mon.get("/machine/rfid", "tx")
     via = ""
     if " " in name:
         err = emulate_in_app(mon, cli, name, data)
@@ -89,13 +89,13 @@ def emulate_check(mon, cli, name, data):
     else:
         cli.watch(f"rfid emulate {name} {data.hex().upper()}", r"NEVER", timeout=1.2)
     for _ in range(50):                         # written after 100 ms quiet
-        after = mon.cmd("qom-get /machine/rfid tx")
+        after = mon.get("/machine/rfid", "tx")
         if after != before:
             break
         time.sleep(0.1)
     else:
         return False, "no capture"
-    path = after.strip().strip('"')
+    path = after
     try:
         frame, mod = fe_rfid.capture_frame(fe_rfid.parse_capture(path))
     except ValueError as e:
@@ -135,7 +135,7 @@ def write_check(mon, cli, name, data):
     t0 = time.time()
     found, out = cli.watch(f"rfid write {name} {data.hex().upper()}",
                            r"Written!|cannot be written", timeout=40)
-    blocks = mon.cmd("qom-get /machine/rfid t5577").strip().strip('"').split()
+    blocks = mon.get("/machine/rfid", "t5577").split()
     mon.cmd("qom-set /machine/rfid tag none")
     if not found or b"Written" not in found.group(0):
         return False, (out.strip().splitlines() or ["no answer"])[-1]

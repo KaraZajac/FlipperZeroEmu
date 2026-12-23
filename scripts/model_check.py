@@ -11,7 +11,9 @@ somebody gave you.  Two ways to it, in some twenty seconds.
 
 The machine without a firmware (QEMU's qtest), its registers written and read
 from here: a GPIO port's registers a byte and two bytes at a time, as the
-chip allows, and the low-power timer after a run of more than 2^32 ticks.
+chip allows, and the low-power timer after a run of more than 2^32 ticks; and
+an infrared signal that is longer than a line of QEMU's monitor, from a file,
+on the receiver's pin.
 
 The models' own source, built into small programs (scripts/model_check/) with
 the compiler's memory checker, which sees every access outside of an array:
@@ -41,6 +43,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from enclave_check import QEMU, Failure, QTest              # noqa: E402
 from files_check import ROOT, check, results                # noqa: E402
 import check_limit  # noqa: E402
+import fe_monitor  # noqa: E402
 import fe_nfc  # noqa: E402
 
 SKIPPED = 77
@@ -51,7 +54,7 @@ CHECKER = ["-fsanitize=address,bounds", "-fno-sanitize-recover=bounds"]
 
 # ------------------------------------------------------------ by registers
 
-GPIOB, LPTIM2 = 0x48000400, 0x40009400
+GPIOA, GPIOB, LPTIM2 = 0x48000000, 0x48000400, 0x40009400
 MODER, IDR, ODR, BSRR, AFRL, BRR = 0x00, 0x10, 0x14, 0x18, 0x20, 0x28
 ICR, CR, CMP, ARR, CNT, ISR = 0x04, 0x10, 0x14, 0x18, 0x1C, 0x00
 CMPM, ARRM = 1, 2
@@ -137,11 +140,38 @@ def lptim_checks(qt):
           seen)
 
 
-def register_part():
-    qt = QTest()
+def ir_checks(qt, monitor, work):
+    m = fe_monitor.Monitor(str(monitor))
+    try:
+        none = m.cmd("qom-set /machine/ir rx file:/nowhere/at.all")
+        air = work / "air.txt"
+        air.write_text(",".join(["500"] * 1999) + "\n")
+        said = m.cmd(f"qom-set /machine/ir rx file:{air}")
+        busy = m.get("/machine/ir", "rx")
+        moder = int(qt.cmd(f"readl {GPIOA + MODER:#x}"), 16)
+        qt.cmd(f"writel {GPIOA + MODER:#x} {moder & ~3:#x}")    # PA0: an input
+        qt.cmd("clock_step 2250000")    # (2 ms before it, half of a mark)
+        levels = []
+        for _ in range(2001):
+            levels.append(int(qt.cmd(f"readl {GPIOA + IDR:#x}"), 16) & 1)
+            qt.cmd("clock_step 500000")
+        done = m.get("/machine/ir", "rx")
+    finally:
+        m.close()
+    check("IR: a signal from a file, longer than a line of QEMU's monitor, on "
+          "the receiver's pin edge for edge; a file that is not there: said",
+          "No such file" in none and not said and busy == "busy" and
+          done == "" and levels == [0, 1] * 999 + [0, 1, 1],
+          f"{none!r} {said!r} {busy!r} {done!r} {levels[:6]} {levels[-6:]}")
+
+
+def register_part(work):
+    monitor = work / "monitor.sock"
+    qt = QTest(monitor=monitor)
     try:
         gpio_checks(qt)
         lptim_checks(qt)
+        ir_checks(qt, monitor, work)
     except (Failure, OSError) as e:
         check("the machine without a firmware answers", False, e)
     finally:
@@ -285,7 +315,8 @@ def main():
     if not QEMU.exists() or not COMMANDS.exists():
         print("skipped: QEMU is not built here (scripts/setup_qemu.sh)")
         return SKIPPED
-    register_part()
+    with tempfile.TemporaryDirectory(prefix="fe-model-") as work:
+        register_part(pathlib.Path(work))
     source_part()
     bad = [label for label, ok in results if not ok]
     print(f"{len(results) - len(bad)} of {len(results)} checks passed")

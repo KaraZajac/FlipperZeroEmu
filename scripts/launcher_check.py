@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -28,6 +29,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -445,8 +447,356 @@ def pins(L, work):
           m.lines == ["qom-set /machine header-record off"], (m.lines, out))
 
 
+# ------------------------------------------- what an emulator is told and says
+
+@contextlib.contextmanager
+def monitor(talk):
+    """A monitor's socket: talk(connection) is each client's other end, from
+    after the greeting"""
+    with tempfile.TemporaryDirectory(prefix="fe-", dir="/tmp") as short, \
+            socket.socket(socket.AF_UNIX) as s:
+        path = f"{short}/monitor.sock"
+        s.bind(path)
+        s.listen(8)
+
+        def serve():
+            with contextlib.suppress(OSError):
+                while True:
+                    c, _ = s.accept()
+                    with contextlib.suppress(OSError), c:
+                        c.sendall(b"QEMU monitor\r\n(qemu) ")
+                        talk(c)
+        threading.Thread(target=serve, daemon=True).start()
+        yield path
+
+
+def heard(c):
+    """A line that a client sent"""
+    line = b""
+    while not line.endswith(b"\n"):
+        part = c.recv(1)
+        if not part:
+            raise OSError("gone")
+        line += part
+    return line.strip().decode()
+
+
+def talking(L, work):
+    import fe_monitor
+    lines = []
+
+    def talk(c):
+        while True:
+            line = heard(c)
+            lines.append(line)
+            if line == "quit":
+                return
+            if line == "slow":
+                time.sleep(0.6)         # (longer than its client waits)
+            text = '"file:/home/Zo\\u00EB/card.txt"' \
+                if line.startswith("qom-get") else f"answer to {line}."
+            c.sendall(f"{line}\r\n{text}\r\n(qemu) ".encode())
+    with monitor(talk) as path:
+        m = fe_monitor.Monitor(path, timeout=0.1)
+        first, _ = said(m.cmd, "slow")
+        time.sleep(0.6)
+        second, _ = said(m.cmd, "second")
+        check("the monitor's answer that comes too late: said, and not taken "
+              "for the answer to the next command",
+              isinstance(first, TimeoutError) and "slow" in str(first) and
+              isinstance(second, OSError), f"{first!r} {second!r}")
+        m = fe_monitor.Monitor(path)
+        got = [m.cmd("info status"), m.get("/machine/nfc", "card")]
+        check("... and one in time is its own; a path in a property has its "
+              "letters, ASCII's or not",
+              got == ["answer to info status.", "file:/home/Zo\u00eb/card.txt"],
+              got)
+        lines.clear()
+        long = [said(m.cmd, line)[0] for line in
+                ("x" * 4096, "a\nmigrate file:x", "a\rmigrate file:x")]
+        check("a line that the monitor would cut, or take for two: not sent",
+              all(isinstance(e, ValueError) for e in long) and not lines,
+              f"{long} {lines}")
+        gone = [said(m.cmd, "quit")[0], said(m.cmd, "more")[0]]
+        check("`quit` ends the emulator, with no complaint; a command after "
+              "it has one",
+              gone[0] == "" and isinstance(gone[1], OSError), gone)
+
+    class Screen(fe_monitor.Monitor):
+        def __init__(self):
+            pass
+
+        def cmd(self, line):
+            pathlib.Path(line.split()[1]).write_bytes(b"P6 1 1 255 abc")
+
+    def elsewhere(*_):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+    with instead(os, replace=elsewhere):
+        got, _ = said(Screen().screenshot, str(work / "shot.ppm"))
+    check("a screenshot as .ppm goes to another file system than /tmp's",
+          got == str(work / "shot.ppm") and
+          (work / "shot.ppm").read_bytes().startswith(b"P6"), repr(got))
+
+
+def signals(L, work):
+    """Infrared and Sub-GHz, to the emulator's line"""
+    import fe_monitor
+    dev = new_device(L, "air")
+    told, says = [], [""]
+
+    class Ear:
+        def __init__(self, path):
+            pass
+
+        def cmd(self, line):
+            told.append(line)
+            return says[0] if len(line) <= fe_monitor.LINE_MOST else "?" * 9999
+
+        def close(self):
+            pass
+    with instead(L.Device, running=lambda self: True), \
+            instead(fe_monitor, Monitor=Ear):
+        got, out = command(L, "-d", "air", "ir", "NEC", "4", "8")
+        short = told.pop()
+        check("a short infrared signal goes to the emulator in its line",
+              got == 0 and short.startswith("qom-set /machine/ir rx 9000,4500,"),
+              short[:80])
+        got, out = command(L, "-d", "air", "ir", "NEC", "4", "8", "--repeat",
+                           "30")
+        long = told.pop()
+        air = dev.dir / "ir-air.txt"
+        check("... and one that its line would not hold from a file, whole",
+              got == 0 and long == f"qom-set /machine/ir rx file:{air}" and
+              air.read_text().count(",") == 2038 and len(out) < 200,
+              f"{long[:80]} {out[:200]}")
+        says[0] = ("Error: ir rx: expected up to 4096 durations in µs (1..10 "
+                   "s), got 'file:/x'")
+        got, _ = command(L, "-d", "air", "ir", "NEC", "4", "8", "--repeat",
+                         "30")
+        check("... which an emulator from before that is told to be",
+              ends(got, "setup_qemu.sh --build"), repr(got))
+        told.clear()
+        bad = [command(L, "-d", "air", "subghz", *words)[0] for words in
+               (("princeton", "0x1234", "--freq", "abc"),
+                ("princeton", "0x1234", "--freq", "nan"),
+                ("princeton", "0x1234", "--freq=-1"), ("raw",), ("raw", "0"))]
+        check("subghz with a frequency that is none, or with no signal: a "
+              "sentence, and nothing goes on the air",
+              all(ends(e, "frequency is as") for e in bad[:3]) and
+              all(ends(e, "empty signal") for e in bad[3:]) and not told,
+              f"{bad} {told}")
+        says[0] = ""
+        for word in ("433.92", "433920000"):
+            command(L, "-d", "air", "subghz", "princeton", "0x1234", "--freq",
+                    word)
+            check(f"... and --freq {word} is 433.92 MHz",
+                  (dev.dir / "subghz-air.txt").read_text().startswith(
+                      "@433920000\n"), told)
+
+
+def port(L, work):
+    """The USB serial port, after a command that failed on it"""
+    import fe_cli
+    with tempfile.TemporaryDirectory(prefix="fe-", dir="/tmp") as short, \
+            instead(L, DEVICES=pathlib.Path(short), firmware_halt=lambda d: None), \
+            socket.socket(socket.AF_UNIX) as s:
+        dev = new_device(L, "port")
+        path, lock = f"{short}/usb.sock", dev.dir / "usb.lock"
+        s.bind(path)
+        s.listen(8)
+
+        def serve():
+            with contextlib.suppress(OSError):
+                while True:
+                    s.accept()[0].close()       # (its USB is gone at once)
+        threading.Thread(target=serve, daemon=True).start()
+        why = []
+        for where in (path, f"{short}/nobody.sock"):
+            with instead(L, usb_serial=lambda d: (("unix", where), None)):
+                got, _ = said(L.open_cli, dev)
+            left = fe_cli.take_port(lock, wait=0.0)
+            why.append((type(got).__name__, isinstance(got, OSError), left.left))
+            fe_cli.leave_port(left)
+        check("a command that finds the Flipper's serial port gone leaves it to "
+              "the next one, which does not take it for one that was cut off",
+              [w[1:] for w in why] == [(True, "")] * 2, why)
+
+
+# --------------------------------------------------- the card's slot, updates
+
+def slot(L, work):
+    import fe_files
+    dev = new_device(L, "slot")
+    for error in (TimeoutError("no answer"), KeyboardInterrupt()):
+        told = []
+
+        class Card(L.card_out):
+            def slot(self, card_in=None):
+                if card_in is not None:
+                    told.append(card_in)
+                return True
+
+            def mounted(self):
+                if told:
+                    raise error
+                return True
+
+        def use():
+            with Card(dev, None, "the files are", "how"):
+                pass
+        with instead(fe_files, ImageFiles=lambda path: None):
+            got, _ = said(use)
+        check(f"push --card, when the firmware does not answer as the card is "
+              f"pulled ({type(error).__name__}): the card is in its slot "
+              "again", got is error and told == [False, True],
+              f"{got!r} {told}")
+
+
+class Update:
+    """`update` with stand-ins for all but itself"""
+
+    def __init__(self, L, work, level, after, interrupt=False, trouble=None):
+        import fe_files
+        self.level, self.levels, self.started = level, [], False
+        dev = new_device(L, "update", uart=b"")
+        pkg = work / "f7-update-x"
+        pkg.mkdir(exist_ok=True)
+        (pkg / "update.fuf").write_text("x")
+
+        def push(*_, **__):
+            if interrupt:               # (Ctrl-C at the last file)
+                os.kill(os.getpid(), signal.SIGINT)
+            return 1, 0
+
+        def log_level(_, new=None):
+            if new:
+                self.level = new
+                self.levels.append(new)
+            return self.level
+
+        def start(cli, manifest):
+            self.started = True
+
+        def wait(*_):
+            if after:
+                self.level = after
+            if isinstance(trouble, Exception) and str(trouble) == "waiting":
+                raise trouble
+            return "back", 4
+
+        def cli(*_, **__):
+            if trouble:
+                raise trouble
+            return types.SimpleNamespace(run=lambda c: "", close=lambda: None)
+        with instead(L.Device, running=lambda self: True), \
+                instead(fe_files, push=push), \
+                instead(L, device_stack=lambda d: None,
+                        unpack_update=lambda *a: (pkg, "x", None),
+                        radio_words=lambda radio: "",
+                        open_card=lambda d: (types.SimpleNamespace(cli=None),
+                                             lambda: None),
+                        card_out=lambda *a: contextlib.nullcontext(),
+                        firmware_log_level=log_level, start_update=start,
+                        await_update=wait, open_cli=cli,
+                        rekeyed_keystores=lambda *a: None,
+                        rekeyed_said=lambda *a: None):
+            self.got, self.out = said(L.send_update, dev, pkg)
+
+
+def update(L, work):
+    u = Update(L, work, "none", None, interrupt=True)
+    check("update, with Ctrl-C at the package's last file: it ends there, and "
+          "nothing is installed",
+          isinstance(u.got, KeyboardInterrupt) and "not installed" in str(u.got)
+          and not u.started, f"{u.got!r}\n{u.out}")
+    u = Update(L, work, "none", None)
+    check("the log level that is lent to an updater (info) is given back when "
+          "that does not change it",
+          u.got == 0 and u.levels == ["info", "none"] and "none again" in u.out
+          and "its updater left" not in u.out, f"{u.got!r} {u.levels}\n{u.out}")
+    u = Update(L, work, "none", "default")
+    check("... and one that it sets is left, and said",
+          u.got == 0 and u.levels == ["info"] and
+          "its updater left the firmware's log level" in u.out,
+          f"{u.got!r} {u.levels}\n{u.out}")
+    for trouble in (TimeoutError("no CLI"), ConnectionError("waiting")):
+        u = Update(L, work, "none", None, trouble=trouble)
+        check(f"... and when it goes wrong after that ({trouble}), it is given "
+              "back too", u.got is trouble and u.level == "none",
+              f"{u.got!r} {u.levels}\n{u.out}")
+
+
+# ----------------------------------------------------------------------- apps
+
+def apps(L, work):
+    import fe_apps
+    dev = new_device(L, "apps", uart=b"")
+    args = argparse.Namespace(list=False, app="X", close=False, no_start=False,
+                              args=[], wait=1, to=None)
+    cli = types.SimpleNamespace(gone=None)
+
+    def taken(_):                       # (the loader has answered already)
+        cli.gone()
+        raise ConnectionError("USB CDC connection closed")
+
+    def crashed(report):
+        def call(_):
+            with open(dev.uart, "ab") as f:
+                f.write(report)
+            raise fe_apps.Restarted("the firmware started again meanwhile")
+        return call
+
+    def app(running, usb=None, fault=None):
+        with instead(L, app_close=lambda d, c: [], firmware_halt=lambda d: None,
+                     firmware_fault=lambda d: fault, usb_taken=lambda d: usb), \
+                instead(L.time, sleep=lambda s: None), \
+                instead(fe_apps, start=lambda *a, **k: ("", False),
+                        running=running):
+            return said(L.app_session, dev, cli, args, None, None)
+    got, out = app(taken, usb="a USB keyboard")
+    check("app, for one that takes the USB port just after it was started: it "
+          "runs, and has the port",
+          got == 0 and "the computer sees a USB keyboard" in out, f"{got!r} {out}")
+    got, out = app(crashed(b"\r\n\x1b[0;31m[CRASH][X] furi_check failed\r\n"))
+    check("app, for one that the firmware crashes with just then: the reason, "
+          "from its log",
+          got == 1 and "crashed with it" in out and "furi_check" in out,
+          f"{got!r} {out}")
+    got, out = app(crashed(b""), fault="MPU fault")
+    check("... or, with no report there, from the emulator's note of it",
+          got == 1 and "crashed with it" in out and "MPU fault" in out,
+          f"{got!r} {out}")
+    got, out = app(crashed(b""))
+    check("... and with neither, that it started again",
+          got == 1 and "started again meanwhile" in out and "does not say why"
+          in out, f"{got!r} {out}")
+
+
+def back(L, work):
+    """The fuzzer's wait for a firmware that crashed"""
+    dev = new_device(L, "back")
+    ways = [ConnectionError("closed"), OSError(errno.EIO, "I/O"),
+            TimeoutError("late"), SystemExit("no CLI"),
+            types.SimpleNamespace(close=lambda: None)]
+
+    def cli(*_, **__):
+        way = ways.pop(0)
+        if isinstance(way, BaseException):
+            raise way
+        return way
+    with instead(L.Device, running=lambda self: True), \
+            instead(L, open_cli=cli, firmware_halt=lambda d: None), \
+            instead(L.time, sleep=lambda s: None):
+        got, _ = said(L.firmware_back, dev)
+    check("a firmware that is on its way back after a crash is waited for, "
+          "whatever its serial port says meanwhile",
+          got is True and not ways, f"{got!r} {ways}")
+
+
 PARTS = {"firmware": firmware, "cards": cards, "undo": undo, "copies": copies,
-         "stop": stop, "pins": pins}
+         "stop": stop, "pins": pins, "monitor": talking, "signals": signals,
+         "port": port, "slot": slot, "update": update, "apps": apps,
+         "back": back}
 
 
 def main():

@@ -79,7 +79,7 @@ def write_check(mon, cli, dev, blank):
     t0 = time.time()
     found, out = cli.watch(f"ikey write Dallas {rom.hex().upper()}",
                            r"Write success|Write fail", timeout=60)
-    now = mon.cmd("qom-get /machine/ibutton rom").strip().strip('"')
+    now = mon.get("/machine/ibutton", "rom")
     mon.cmd("qom-set /machine/ibutton key none")
     if not found or b"success" not in found.group(0):
         return False, f"{found.group(0).decode() if found else 'no answer'}; ROM {now}"
@@ -90,16 +90,16 @@ def write_check(mon, cli, dev, blank):
 
 def reader_read(mon, timeout=120):
     """Run the virtual 1-Wire reader; the .ibtn file it wrote, or None."""
-    before = mon.cmd("qom-get /machine/ibutton tx").strip().strip('"')
+    before = mon.get("/machine/ibutton", "tx")
     err = mon.cmd("qom-set /machine/ibutton reader read")
     if err:
         raise ValueError(err)
     end = time.time() + timeout
-    while mon.cmd("qom-get /machine/ibutton reader").strip().strip('"'):
+    while mon.get("/machine/ibutton", "reader"):
         if time.time() > end:
             return None
         time.sleep(0.2)
-    after = mon.cmd("qom-get /machine/ibutton tx").strip().strip('"')
+    after = mon.get("/machine/ibutton", "tx")
     return after if after != before and after.endswith(".ibtn") else None
 
 
@@ -151,17 +151,17 @@ def emulate_dallas(mon, cli, kind):
 def emulate_wave(mon, cli, kind):
     """`ikey emulate` a Cyfral or Metakom key: the capture must decode back."""
     data = fe_ibutton.hexbytes(SAMPLES[kind][0])
-    before = mon.cmd("qom-get /machine/ibutton tx")
+    before = mon.get("/machine/ibutton", "tx")
     cli.watch(f"ikey emulate {kind.capitalize()} {data.hex().upper()}", r"NEVER",
               timeout=1.5)
     for _ in range(50):                         # written after 100 ms quiet
-        after = mon.cmd("qom-get /machine/ibutton tx")
+        after = mon.get("/machine/ibutton", "tx")
         if after != before:
             break
         time.sleep(0.1)
     else:
         return False, "no capture"
-    path = after.strip().strip('"')
+    path = after
     try:
         proto, got = fe_ibutton.decode_capture(fe_ibutton.parse_capture(path))
     except ValueError as e:

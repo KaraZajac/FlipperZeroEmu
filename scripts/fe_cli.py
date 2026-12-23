@@ -113,18 +113,26 @@ class FlipperCli:
         self.cut = ""
         if lock:
             self.take(lock, wait)
-        if kind == "pty":
-            import tty
-            self.fd = os.open(where, os.O_RDWR | os.O_NOCTTY)
-            tty.setraw(self.fd)
-        elif kind in ("unix", "tcp"):
-            fam = socket.AF_UNIX if kind == "unix" else socket.AF_INET
-            self.sock = socket.socket(fam, socket.SOCK_STREAM)
-            self.sock.settimeout(timeout)
-            self.sock.connect(where)
-            self.fd = self.sock.fileno()
-        else:
-            raise ValueError(f"cannot connect to a '{kind}' chardev")
+        try:
+            if kind == "pty":
+                import tty
+                self.fd = os.open(where, os.O_RDWR | os.O_NOCTTY)
+                tty.setraw(self.fd)
+            elif kind in ("unix", "tcp"):
+                fam = socket.AF_UNIX if kind == "unix" else socket.AF_INET
+                self.sock = socket.socket(fam, socket.SOCK_STREAM)
+                self.sock.settimeout(timeout)
+                self.sock.connect(where)
+                self.fd = self.sock.fileno()
+            else:
+                raise ValueError(f"cannot connect to a '{kind}' chardev")
+        except BaseException:           # (nothing was begun there)
+            if self.sock:
+                self.sock.close()
+            if self.lock:
+                leave_port(self.lock)
+                self.lock = None
+            raise
         self.buf = b""
         # gone(): asked while a prompt is long in coming; true = none will
         # come (the firmware has halted), and the wait ends there

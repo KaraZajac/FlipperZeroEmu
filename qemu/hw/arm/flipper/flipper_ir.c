@@ -8,6 +8,8 @@
  * A signal is injected as mark/space durations in microseconds, starting
  * with a mark, written to the "rx" property of /machine/ir, e.g.
  *   qom-set /machine/ir rx 9000,4500,560,560,...,560
+ * or, for a signal that is longer than a line of the monitor (4095
+ * characters), "file:PATH" with the same in it.
  * Every edge reaches TIM2 with its exact virtual time, so the captured
  * durations are exact even when QEMU's main loop fires a little late.
  *
@@ -88,10 +90,21 @@ static char *ir_get_rx(Object *obj, Error **errp)
 static void ir_set_rx(Object *obj, const char *value, Error **errp)
 {
     FlipperIrState *s = FLIPPER_IR(obj);
-    g_auto(GStrv) parts = g_strsplit_set(value, " ,;\t\n", -1);
+    g_autofree char *text = NULL;
+    g_auto(GStrv) parts = NULL;
     g_autofree uint32_t *dur = g_new0(uint32_t, IR_MAX_EDGES);
     int n = 0;
 
+    if (g_str_has_prefix(value, "file:")) {
+        g_autoptr(GError) err = NULL;
+
+        if (!g_file_get_contents(value + 5, &text, NULL, &err)) {
+            error_setg(errp, "ir rx: %s", err->message);
+            return;
+        }
+        value = text;
+    }
+    parts = g_strsplit_set(value, " ,;\t\r\n", -1);
     for (int i = 0; parts[i]; i++) {
         uint64_t v;
 
@@ -225,7 +238,8 @@ static void ir_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->pin, "out", 1);
     object_property_add_str(obj, "rx", ir_get_rx, ir_set_rx);
     object_property_set_description(obj, "rx",
-        "Receive a signal: mark/space durations in µs, starting with a mark");
+        "Receive a signal: mark/space durations in µs, starting with a mark, "
+        "or file:PATH of them");
     object_property_add_str(obj, "tx", ir_get_tx, NULL);
     object_property_set_description(obj, "tx",
         "The latest transmission, saved as an .ir file");

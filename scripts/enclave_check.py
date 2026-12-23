@@ -159,12 +159,15 @@ def host_check():
 # ------------------------------------------------------------------- qtest
 
 class QTest:
-    """The machine without a CPU running: registers through QEMU's qtest."""
+    """The machine without a CPU running: registers through QEMU's qtest.
+    monitor: a socket's path, for QEMU's monitor beside them"""
 
-    def __init__(self, qemu=QEMU):
+    def __init__(self, qemu=QEMU, monitor=None):
         self.p = subprocess.Popen(
             [str(qemu), "-M", "flipper-zero", "-accel", "qtest", "-qtest", "stdio",
-             "-display", "none", "-monitor", "none", "-serial", "none"],
+             "-display", "none", "-monitor",
+             f"unix:{monitor},server=on,wait=off" if monitor else "none",
+             "-serial", "none"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.buf = b""
 

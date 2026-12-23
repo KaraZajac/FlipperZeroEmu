@@ -257,7 +257,7 @@ def ir_tx_check(mon: Monitor) -> bool:
             cli.run("ir tx NEC 04 08", timeout=20)
             path = ""
             for _ in range(int(HEARD_S * 10)):
-                path = mon.cmd("qom-get /machine/ir tx").strip().strip('"')
+                path = mon.get("/machine/ir", "tx")
                 if path:
                     break
                 time.sleep(0.1)
@@ -344,7 +344,7 @@ def subghz_tx_check(mon: Monitor):
         return False
     if "failed to start" in out:
         return None
-    tx = mon.cmd("qom-get /machine/subghz tx").strip().strip('"')
+    tx = mon.get("/machine/subghz", "tx")
     durs = [int(v) for v in re.findall(r"[+-]?\d+", tx.split(",", 1)[-1])]
     # 0x95D5D4: 1 = 1170/-390, 0 = 390/-1170, then the 30-TE guard
     bits = [1 if d > 700 else 0 for d in durs[0:48:2]]
@@ -386,7 +386,7 @@ def rfid_emulate_check(mon: Monitor, devdir: pathlib.Path) -> bool:
             cli.read_until_prompt(HEARD_S)
             path = ""
             for _ in range(50):         # written once the field is quiet
-                path = mon.cmd("qom-get /machine/rfid tx").strip().strip('"')
+                path = mon.get("/machine/rfid", "tx")
                 if path:
                     break
                 time.sleep(0.1)
@@ -433,7 +433,7 @@ def rfid_write_check(mon: Monitor) -> bool:
             found, out = cli.watch("rfid write H10301 2A1F7B", r"Written!", timeout=40)
         finally:
             cli.close()
-            blocks = mon.cmd("qom-get /machine/rfid t5577").strip().strip('"')
+            blocks = mon.get("/machine/rfid", "t5577")
             mon.cmd("qom-set /machine/rfid tag none")
     except (OSError, TimeoutError, ConnectionError, TypeError) as e:
         print(f"  rfid write: {e}")
@@ -502,14 +502,14 @@ def ibutton_emulate_check(mon: Monitor) -> bool:
                 print(f"  ibutton emulate: {out.strip()[-200:]!r}")
                 return False
             time.sleep(0.5)
-            before = mon.cmd("qom-get /machine/ibutton tx").strip().strip('"')
+            before = mon.get("/machine/ibutton", "tx")
             if mon.cmd("qom-set /machine/ibutton reader read"):
                 return False
             for _ in range(300):
-                if not mon.cmd("qom-get /machine/ibutton reader").strip().strip('"'):
+                if not mon.get("/machine/ibutton", "reader"):
                     break
                 time.sleep(0.1)
-            path = mon.cmd("qom-get /machine/ibutton tx").strip().strip('"')
+            path = mon.get("/machine/ibutton", "tx")
         finally:
             # stop it, and see the prompt: a ^C written just before closing
             # the port can be lost, and the next command would land in it
@@ -539,17 +539,17 @@ def ibutton_wave_check(mon: Monitor, devdir: pathlib.Path) -> bool:
         cli = FlipperCli(usb_endpoint(mon))
         try:
             cli.read_until_prompt(15)
-            before = mon.cmd("qom-get /machine/ibutton tx")
+            before = mon.get("/machine/ibutton", "tx")
             cli.watch("ikey emulate Metakom C355330F", r"NEVER", timeout=1.5)
             for _ in range(50):         # written after 100 ms without a level
-                after = mon.cmd("qom-get /machine/ibutton tx")
+                after = mon.get("/machine/ibutton", "tx")
                 if after != before:
                     break
                 time.sleep(0.1)
             else:
                 print("  ibutton wave: no capture")
                 return False
-            path = after.strip().strip('"')
+            path = after
             proto, data = fe_ibutton.decode_capture(fe_ibutton.parse_capture(path))
             if (proto, data.hex().upper()) != ("Metakom", "C355330F"):
                 print(f"  ibutton wave: decoded {proto} {data.hex().upper()} ({path})")
@@ -772,13 +772,13 @@ def nfc_emulate_check(mon: Monitor):
             if not found:
                 nfc_leave(cli)
                 return False
-            before = mon.cmd("qom-get /machine/nfc tx").strip().strip('"')
+            before = mon.get("/machine/nfc", "tx")
             mon.cmd("qom-set /machine/nfc reader ntag")
             for _ in range(100):
                 time.sleep(0.1)
-                if not mon.cmd("qom-get /machine/nfc reader").strip().strip('"'):
+                if not mon.get("/machine/nfc", "reader"):
                     break
-            path = mon.cmd("qom-get /machine/nfc tx").strip().strip('"')
+            path = mon.get("/machine/nfc", "tx")
             cli.write(b"\x03")
             cli.watch("", NFC_PROMPT, timeout=30, stop=False)
             nfc_leave(cli)

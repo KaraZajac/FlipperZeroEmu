@@ -317,7 +317,7 @@ def check_rssi(dev):
             time.sleep(2.0)
             vals = []
             for _ in range(5):
-                vals.append(float(mon.cmd("qom-get /machine/subghz rssi").strip().strip('"')))
+                vals.append(float(mon.get("/machine/subghz", "rssi")))
                 time.sleep(0.1)
             readings[label] = sum(vals) / len(vals)
         finally:

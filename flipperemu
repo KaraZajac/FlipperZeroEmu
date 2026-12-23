@@ -82,6 +82,7 @@ USB: the firmware's USB serial port (CLI and protobuf RPC) is bridged to a
 pty by default (--usb), linked as devices/<name>/usb.tty while running.
 """
 import argparse
+import contextlib
 import io
 import json
 import os
@@ -103,7 +104,8 @@ ROOT = pathlib.Path(__file__).resolve().parent
 REKEYED_OVERLAY = ROOT / "keystores" / "overlay"   # re-keyed Sub-GHz keystores
 sys.path.insert(0, str(ROOT / "scripts"))
 import fe_header                                # noqa: E402  (small: the rest
-                                                # is imported where it is used)
+import fe_text                                  # noqa: E402  is imported where
+                                                # it is used)
 
 QEMU = ROOT / "build" / "qemu" / "qemu-system-arm"
 # the coverage plugin (qemu/plugins/fe_cov.c): `run --coverage` loads it
@@ -1036,6 +1038,8 @@ def i2c_begin(dev, proc, specs):
                                   f"0x{address:02x} did not take {name}="
                                   f"{value}: {why}", file=sys.stderr,
                                   flush=True)
+            except OSError as e:
+                print(f"[{dev.name}] --i2c: {e}", file=sys.stderr, flush=True)
             finally:
                 m.close()
             return
@@ -4542,6 +4546,30 @@ def fuzz_inputs(target, paths):
     return out
 
 
+def firmware_back(dev, seconds=120.0):
+    """After a crash, until its CLI answers.  A firmware that crashed starts
+    again by itself; one that halted or locked up, or whose CLI stays away,
+    is reset.  -> whether it is back"""
+    end, reset_at = time.time() + seconds, time.time() + 25
+    while time.time() < end:
+        if not dev.running():
+            return False
+        try:
+            if firmware_halt(dev) or time.time() > reset_at:
+                m = open_monitor(dev)
+                try:
+                    m.cmd("system_reset")
+                finally:
+                    m.close()
+                reset_at = time.time() + 40
+                time.sleep(1.0)
+            open_cli(dev, timeout=5.0).close()
+            return True
+        except (SystemExit, OSError):   # (its serial port comes and goes
+            time.sleep(0.5)             # with its USB)
+    return False
+
+
 def cmd_fuzz(args):
     """Inputs to the firmware's parsers, made from those that got somewhere
     new, until one crashes it (scripts/fe_fuzz.py)"""
@@ -4638,24 +4666,7 @@ def cmd_fuzz(args):
             except (fe_apps.AppError, fe_apps.Restarted, OSError, TimeoutError):
                 pass
 
-        @staticmethod
-        def recover():
-            """A firmware that crashed starts again by itself; one that
-            halted or locked up, or whose CLI stays away, is reset"""
-            end, reset_at = time.time() + 120, time.time() + 25
-            while time.time() < end:
-                if not dev.running():
-                    return False
-                if firmware_halt(dev) or time.time() > reset_at:
-                    ask_monitor("system_reset")
-                    reset_at = time.time() + 40
-                    time.sleep(1.0)
-                try:
-                    open_cli(dev, timeout=5.0).close()
-                    return True
-                except SystemExit:
-                    time.sleep(0.5)
-            return False
+        recover = staticmethod(lambda: firmware_back(dev))
 
     opts = {k: v for k, v in (("max", args.max), ("frequency", args.frequency),
                               ("command", args.command), ("ext", args.ext),
@@ -4842,6 +4853,15 @@ def open_cli(dev, prompt=True, timeout=15.0):
         what, todo = halt_text(dev, halt)
         sys.exit(f"[{dev.name}] no CLI: the firmware {what}.  {todo}")
     cli = FlipperCli(ep, lock=dev.dir / "usb.lock")
+    try:
+        return cli_at_prompt(dev, cli, prompt, timeout)
+    except BaseException:
+        cli.close()                     # (the port is the next command's)
+        raise
+
+
+def cli_at_prompt(dev, cli, prompt, timeout):
+    """open_cli()'s FlipperCli, once the firmware asks for a command"""
     cli.gone = lambda: firmware_halt(dev)
     waited = 0.0
     if cli.cut:
@@ -4879,7 +4899,6 @@ def open_cli(dev, prompt=True, timeout=15.0):
                 f"`./flipperemu -d {dev.name} reset` starts the firmware "
                 "again)")
         except TimeoutError as e:
-            cli.close()
             sys.exit(f"[{dev.name}] {e}")
     return cli
 
@@ -5992,8 +6011,13 @@ class card_out:
         image = fe_files.ImageFiles(self.dev.sd)
         print(f"[{name}] its card is out of the slot for a moment: "
               f"{self.what} written to its image", flush=True)
-        self.slot(False)
-        if not self.wait(False, 10.0):
+        try:
+            self.slot(False)
+            gone = self.wait(False, 10.0)
+        except BaseException:           # (`with` has no __exit__ for this)
+            self.slot(True)
+            raise
+        if not gone:
             self.slot(True)
             sys.exit(f"[{name}] the firmware did not let go of its card when "
                      "it was pulled out, so nothing was written to it.  "
@@ -6172,8 +6196,9 @@ def send_update(dev, pkg, keep_radio=False, wait=True, timeout=900.0,
     def give_back():
         """The log level that was lent to the updater: as it was again,
         from the firmware's next start"""
-        if lent and dev.running():
-            firmware_log_level(dev, was)
+        with contextlib.suppress(OSError, SystemExit):  # (what went wrong
+            if lent and dev.running():                  # is said, not this)
+                firmware_log_level(dev, was)
 
     with tempfile.TemporaryDirectory(prefix="fe-update-") as tmp:
         pdir, label, radio = unpack_update(pkg, pathlib.Path(tmp), keep_radio,
@@ -6206,6 +6231,10 @@ def send_update(dev, pkg, keep_radio=False, wait=True, timeout=900.0,
                                   "is") as image:
                         fe_files.push(image, [pdir], "/ext/update/",
                                       stop=stop, say=say)
+                if stop():              # (at the last file, or after it)
+                    raise fe_files.Interrupted(
+                        "interrupted: the package is on the card, and is not "
+                        "installed")
             log = fe_log.Log(dev.uart, tail=4096)
             log.poll()                  # from here on: what the updater logs
             was = firmware_log_level(dev)
@@ -6246,10 +6275,12 @@ def send_update(dev, pkg, keep_radio=False, wait=True, timeout=900.0,
     start = time.monotonic()
     try:
         how, starts = await_update(dev, log, timeout)
-    except KeyboardInterrupt:
+    except BaseException as e:
         give_back()
-        raise KeyboardInterrupt("no longer waiting: the update goes on on the "
-                                "Flipper") from None
+        if isinstance(e, KeyboardInterrupt):
+            raise KeyboardInterrupt("no longer waiting: the update goes on on "
+                                    "the Flipper") from None
+        raise
     finally:
         log.close()
         if sys.stderr.isatty():
@@ -6272,6 +6303,12 @@ def send_update(dev, pkg, keep_radio=False, wait=True, timeout=900.0,
         sys.exit(f"[{dev.name}] the Flipper's USB serial port is not back "
                  f"after {took:.0f} s (its log shows {starts} starts): the "
                  f"updater may still work, or wait at an error.  {look}")
+    left = firmware_log_level(dev)
+    if lent and left == "info":         # the updater did not change it
+        give_back()
+        print(f"[{dev.name}] the firmware's log level is {was} again, from "
+              "its next start")
+        left = was
     cli = open_cli(dev, timeout=30.0)
     keys = trouble = None
     try:
@@ -6290,7 +6327,6 @@ def send_update(dev, pkg, keep_radio=False, wait=True, timeout=900.0,
     print(f"[{dev.name}] updated in {took:.0f} s: it runs {runs}"
           + (f" ({more})" if more else ""))
     rekeyed_said(dev, keys, trouble)
-    left = firmware_log_level(dev)
     if left != was:
         # the firmware's own doing (the official updater: default; Unleashed's:
         # none), and what a real Flipper has after an update too
@@ -6369,6 +6405,9 @@ def app_copy(files, local, to):
     with held_interrupt("stopping after this piece") as stop:
         fe_files.push(files, [local], target, progress=transfer_progress(),
                       stop=stop)
+        if stop():                      # (at its last piece)
+            raise fe_files.Interrupted(f"interrupted: {target} is on the "
+                                       "card, and that is all")
     return target
 
 
@@ -6566,7 +6605,7 @@ def app_session(dev, cli, args, local, fap):
               "`press right` / `press back` from another terminal); in "
               f"{left:g} s it is cancelled with Back.", file=sys.stderr)
 
-    said = lost = now = None
+    said = lost = now = again = None
     cancelled = False
     try:
         said, cancelled = fe_apps.start(cli, what, " ".join(args.args),
@@ -6578,6 +6617,8 @@ def app_session(dev, cli, args, local, fap):
                 now = fe_apps.running(cli)
     except PortTaken:
         pass
+    except fe_apps.Restarted as e:
+        again = str(e)
     except (ConnectionError, TimeoutError) as e:
         lost = str(e)
     lines, crash = logged()
@@ -6593,8 +6634,13 @@ def app_session(dev, cli, args, local, fap):
         why = f"the firmware {what}.  {todo}"
     elif crash:
         why = f"the firmware crashed with it, and started again: {crash}"
-    elif lost:
-        why = lost
+    elif again:
+        # (its report is lost when it comes in the middle of another
+        # thread's line: the emulator may have the reason still)
+        fault = firmware_fault(dev)
+        why = (f"{again}, and its log does not say why"
+               if not fault or fault == NO_REASON else
+               f"the firmware crashed with it, and started again: {fault}")
     elif said or cancelled:
         why = (("nobody answered the Flipper's question, and it was cancelled "
                 "with Back.  " if cancelled else "")
@@ -6609,6 +6655,8 @@ def app_session(dev, cli, args, local, fap):
               "until the app is left (its Back button: "
               f"`./flipperemu -d {dev.name} press back`).")
         return 0
+    elif lost:                          # (after the port: an app that takes
+        why = lost                      # it has our question lost too)
     else:
         print(f'[{dev.name}] "{now}" runs' if now
               else f"[{dev.name}] it was started, and has ended already")
@@ -6647,7 +6695,7 @@ def cmd_mkdir(args):
 
 def cmd_ir(args):
     import fe_ir
-    from fe_monitor import Monitor
+    from fe_monitor import LINE_MOST, Monitor
     dev = Device(args.device)
     if not dev.running():
         sys.exit(f"[{dev.name}] not running")
@@ -6667,13 +6715,40 @@ def cmd_ir(args):
         sys.exit(f"ir: {e}")
     if not durs:
         sys.exit("ir: empty signal")
+    text = ",".join(map(str, durs))
+    long = len("qom-set /machine/ir rx " + text) > LINE_MOST
+    if long:                                # past what the monitor takes
+        air = dev.dir / "ir-air.txt"
+        air.write_text(text + "\n")
+        text = f"file:{air}"
     m = Monitor(str(dev.monitor))
-    err = m.cmd("qom-set /machine/ir rx " + ",".join(map(str, durs)))
-    m.close()
+    try:
+        err = m.cmd(f"qom-set /machine/ir rx {text}")
+    finally:
+        m.close()
+    if err and long and "got 'file:" in err:
+        sys.exit("ir: this emulator is from before it took a signal of that "
+                 f"length ({len(durs)} marks and spaces): scripts/"
+                 "setup_qemu.sh --build builds the one that does; then stop "
+                 "the device and run it again")
     if err:
         sys.exit(f"ir: {err}")
-    print(f"[{dev.name}] IR {label}: {len(durs)} marks/spaces, {sum(durs) / 1000:.0f} ms")
+    print(f"[{dev.name}] IR {fe_text.shown(label)}: {len(durs)} marks/spaces, "
+          f"{sum(durs) / 1000:.0f} ms")
     return 0
+
+
+def subghz_hz(word):
+    """--freq's MHz (433.92), or Hz (433920000)"""
+    try:
+        value = float(word)
+        hz = round(value * 1e6 if value < 10000 else value)
+        if 0 < hz < 1 << 32:
+            return hz
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError(f"--freq {word}: a frequency is as 433.92 (MHz) or "
+                     "433920000 (Hz)")
 
 
 def cmd_subghz(args):
@@ -6694,7 +6769,7 @@ def cmd_subghz(args):
                  "holtek|linear KEY | subghz raw +H -L ... | subghz --sdr SOURCE")
     try:
         if sig[0].endswith(".sub"):
-            label = pathlib.Path(sig[0]).name
+            label = fe_text.shown(pathlib.Path(sig[0]).name)
             freq, durs = fe_subghz.parse_sub(sig[0])
         elif sig[0].lower().replace("_", "-") in fe_subghz.WORDS and len(sig) == 2:
             name, bits, durs = fe_subghz.encode(sig[0], int(sig[1], 0),
@@ -6705,10 +6780,12 @@ def cmd_subghz(args):
         else:
             sys.exit("usage: subghz FILE.sub | subghz princeton|came|nice-flo|"
                      "gatetx|holtek|linear KEY | subghz raw +H -L ...")
+        if args.freq:
+            freq = subghz_hz(args.freq)
     except (ValueError, KeyError, OSError) as e:
         sys.exit(f"subghz: {e}")
-    if args.freq:
-        freq = int(float(args.freq) * 1e6) if float(args.freq) < 10000 else int(args.freq)
+    if not any(durs):
+        sys.exit("subghz: empty signal")
     freq = freq or 433920000
     air = dev.dir / "subghz-air.txt"          # long captures: past HMP line limits
     air.write_text(f"@{freq}\n" + "\n".join(map(str, durs)) + "\n")
@@ -6772,6 +6849,7 @@ def cmd_rfid(args):
                      "rfid t5577 [BLOCK0 ...] | rfid none | rfid --list")
     except (ValueError, KeyError, OSError) as e:
         sys.exit(f"rfid: {e}")
+    label = label and fe_text.shown(label)
     m = Monitor(str(dev.monitor))
     try:
         for prop, on in (("reader", args.reader), ("noise", args.noise)):
@@ -6796,8 +6874,8 @@ def cmd_rfid(args):
             dev.set_held("rfid", None if value == "none" else label)
             print(f"[{dev.name}] 125 kHz field: {label}")
         else:
-            get = lambda prop: m.cmd(f"qom-get /machine/rfid {prop}").strip().strip('"')
-            onoff = lambda prop: "on" if get(prop) == "true" else "off"
+            get = lambda prop: qom_get(m, "/machine/rfid", prop)
+            onoff = lambda prop: "on" if get(prop) else "off"
             print(f"[{dev.name}] its reader's field: {get('field')}; tag in it: "
                   f"{'yes' if get('tag') else 'none'}; field noise: {onoff('noise')}; "
                   f"a virtual reader's field around it: {onoff('reader')}")
@@ -6971,14 +7049,15 @@ def nfc_reader_program(dev, args):
             sys.exit(f"nfc --reader {args.reader} CARD.nfc: the card's file; its "
                      "keys are the reader's")
         try:
-            text = pathlib.Path(args.card[0]).read_text()
+            text = fe_text.read(args.card[0])
             fields = fe_nfc.parse_nfc_text(text)
         except (OSError, ValueError) as e:
             sys.exit(f"nfc --reader: {e}")
         if kind not in (fields.get("Device type"),
                         fields.get("NTAG/Ultralight type")):
             sys.exit(f"nfc --reader {args.reader}: {args.card[0]} is not {words} "
-                     f"card's file (Device type: {fields.get('Device type')})")
+                     "card's file (Device type: "
+                     f"{fe_text.shown(fields.get('Device type'))})")
         who = (f"{words} reader with the key"
                f"{'s' if args.reader in ('classic', 'mfplus') else ''} "
                f"of {args.card[0]}")
@@ -7051,7 +7130,7 @@ def cmd_nfc(args):
         try:                                    # (the monitor may be busy)
             m = Monitor(str(dev.monitor))
             try:
-                held = m.cmd("qom-get /machine/nfc card").strip().strip('"')
+                held = qom_get(m, "/machine/nfc", "card")
             finally:
                 m.close()
         except ConnectionError:
@@ -7088,7 +7167,7 @@ def cmd_nfc(args):
     if args.reader:
         m = Monitor(str(dev.monitor))
         try:
-            before = m.cmd("qom-get /machine/nfc tx").strip().strip('"')
+            before = qom_get(m, "/machine/nfc", "tx")
             err = m.cmd(f"qom-set /machine/nfc reader {args.reader}")
             if err:
                 sys.exit(f"nfc: {err}")
@@ -7100,9 +7179,9 @@ def cmd_nfc(args):
                   "Flipper; waiting for it to finish...", flush=True)
             for _ in range(150):
                 time.sleep(0.1)
-                if not m.cmd("qom-get /machine/nfc reader").strip().strip('"'):
+                if not qom_get(m, "/machine/nfc", "reader"):
                     break
-            after = m.cmd("qom-get /machine/nfc tx").strip().strip('"')
+            after = qom_get(m, "/machine/nfc", "tx")
         finally:
             m.close()
         if after and after != before:
@@ -7119,7 +7198,8 @@ def cmd_nfc(args):
         elif len(card) == 1 and card[0].endswith(".nfc"):
             fields = fe_nfc.parse_nfc(card[0])
             desc = fe_nfc.describe(fields)
-            label = f"{desc.splitlines()[0][2:]} {fields['UID']} ({pathlib.Path(card[0]).name})"
+            uid = next(l[4:] for l in desc.splitlines() if l.startswith("uid "))
+            label = f"{desc.splitlines()[0][2:]} {uid.upper()} ({pathlib.Path(card[0]).name})"
         elif len(card) == 1 and card[0].lower().endswith(".json"):     # a Proxmark3 dump
             desc = fe_nfc.describe_pm3(card[0])
             uid = next(l[4:] for l in desc.splitlines() if l.startswith("uid "))
@@ -7148,12 +7228,13 @@ def cmd_nfc(args):
                      "felica-standard IDM | nfc slix UID | nfc none")
     except (ValueError, KeyError, OSError) as e:
         sys.exit(f"nfc: {e}")
+    label = label and fe_text.shown(label)
     m = Monitor(str(dev.monitor))
     try:
         if label is None:
-            field = m.cmd("qom-get /machine/nfc field").strip() == "true"
+            field = qom_get(m, "/machine/nfc", "field")
             print(f"[{dev.name}] card in the field: "
-                  f"{m.cmd('qom-get /machine/nfc card').strip().strip(chr(34)) or 'none'}"
+                  f"{qom_get(m, '/machine/nfc', 'card') or 'none'}"
                   f"; a reader's field around it: {'on' if field else 'off'}")
             return 0
         value = "none"
@@ -7182,7 +7263,7 @@ def cmd_ibutton(args):
     if args.reader:
         m = Monitor(str(dev.monitor))
         try:
-            before = m.cmd("qom-get /machine/ibutton tx").strip().strip('"')
+            before = qom_get(m, "/machine/ibutton", "tx")
             err = m.cmd("qom-set /machine/ibutton reader read")
             if err:
                 sys.exit(f"ibutton: {err}")
@@ -7193,9 +7274,9 @@ def cmd_ibutton(args):
                   "reading...", flush=True)
             for _ in range(1200):           # a DS1996's 8 KB: ~5 s, more if it resumes
                 time.sleep(0.1)
-                if not m.cmd("qom-get /machine/ibutton reader").strip().strip('"'):
+                if not qom_get(m, "/machine/ibutton", "reader"):
                     break
-            after = m.cmd("qom-get /machine/ibutton tx").strip().strip('"')
+            after = qom_get(m, "/machine/ibutton", "tx")
         finally:
             m.close()
         if after and after != before and after.endswith(".ibtn"):
@@ -7240,14 +7321,15 @@ def cmd_ibutton(args):
         rom = next((l[4:] for l in desc.splitlines() if l.startswith("rom ")), None)
         if rom:
             label += f" {rom.upper()}"
+    label = label and fe_text.shown(label)
     m = Monitor(str(dev.monitor))
     try:
         if label is None:
-            cur = m.cmd("qom-get /machine/ibutton key").strip().strip('"')
+            cur = qom_get(m, "/machine/ibutton", "key") or ""
             first = ""
             if cur.startswith("file:") and pathlib.Path(cur[5:]).is_file():
                 first = pathlib.Path(cur[5:]).read_text().splitlines()[0][2:]
-            rom = m.cmd("qom-get /machine/ibutton rom").strip().strip('"')
+            rom = qom_get(m, "/machine/ibutton", "rom")
             print(f"[{dev.name}] key on the iButton contact: {first or 'none'}"
                   + (f", ROM now {rom}" if rom else ""))
             return 0
