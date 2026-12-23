@@ -1053,6 +1053,9 @@ def describe_pm3(path):
 
 def describe_dump(path, d):
     kind = d.get("FileType", "")
+    if kind not in ("mfcard", "mfc v2", "mfc v3", "mfu"):
+        raise ValueError(f"{path}: Proxmark3 FileType {kind!r} is not supported "
+                         "(mfcard, mfc v2, mfc v3, mfu are)")
     card = d.get("Card", {})
     blocks = d.get("blocks", {})
     hexb = lambda v: bytes.fromhex(str(v).replace(" ", ""))
@@ -1077,36 +1080,33 @@ def describe_dump(path, d):
                f"sak {sak[:1].hex()}"]
         out += [f"mem {b.hex(' ')}" for b in mem]
         return "\n".join(out) + "\n"
-    if kind == "mfu":
-        version = hexb(card.get("Version", "00" * 8))
-        name = {0x0F: "NTAG213", 0x11: "NTAG215", 0x13: "NTAG216"}.get(
-            version[6] if len(version) == 8 and version[2] == 0x04 else None,
-            "Mifare Ultralight")
-        if len(mem) > T2_PAGES_MOST:
-            raise ValueError(f"{path}: {len(mem)} pages, and a tag has "
-                             f"{T2_PAGES_MOST} at most")
-        # an Ultralight C has no version to give, and 44 pages that can be
-        # read; the client adds its key, pages 44 to 47, when it knew that
-        # (zeros in a dump without it, as in the firmware's own files)
-        ulc = not any(version) and 44 <= len(mem) <= 48
-        if ulc:
-            name = "Mifare Ultralight C"
-            mem += [bytes(4)] * (48 - len(mem))
-        out = [f"# {name} (Proxmark3 dump)", "type t2", f"uid {uid.hex(' ')}",
-               "atqa 44 00", "sak 00"] + (["ulc 1"] if ulc else [])
-        if any(version):
-            out.append(f"version {version.hex(' ')}")
-        if card.get("Signature"):
-            out.append(f"signature {hexb(card['Signature']).hex(' ')}")
-        for i in range(3):
-            if card.get(f"Counter{i}"):
-                out.append(f"counter{i} {int.from_bytes(hexb(card[f'Counter{i}']), 'little')}")
-            if card.get(f"Tearing{i}"):
-                out.append(f"tearing{i} {hexb(card[f'Tearing{i}'])[:1].hex()}")
-        out += [f"mem {b.hex(' ')}" for b in mem]
-        return "\n".join(out) + "\n"
-    raise ValueError(f"{path}: Proxmark3 FileType {kind!r} is not supported "
-                     "(mfcard, mfc v2, mfc v3, mfu are)")
+    version = hexb(card.get("Version", "00" * 8))
+    name = {0x0F: "NTAG213", 0x11: "NTAG215", 0x13: "NTAG216"}.get(
+        version[6] if len(version) == 8 and version[2] == 0x04 else None,
+        "Mifare Ultralight")
+    if len(mem) > T2_PAGES_MOST:
+        raise ValueError(f"{path}: {len(mem)} pages, and a tag has "
+                         f"{T2_PAGES_MOST} at most")
+    # an Ultralight C has no version to give, and 44 pages that can be
+    # read; the client adds its key, pages 44 to 47, when it knew that
+    # (zeros in a dump without it, as in the firmware's own files)
+    ulc = not any(version) and 44 <= len(mem) <= 48
+    if ulc:
+        name = "Mifare Ultralight C"
+        mem += [bytes(4)] * (48 - len(mem))
+    out = [f"# {name} (Proxmark3 dump)", "type t2", f"uid {uid.hex(' ')}",
+           "atqa 44 00", "sak 00"] + (["ulc 1"] if ulc else [])
+    if any(version):
+        out.append(f"version {version.hex(' ')}")
+    if card.get("Signature"):
+        out.append(f"signature {hexb(card['Signature']).hex(' ')}")
+    for i in range(3):
+        if card.get(f"Counter{i}"):
+            out.append(f"counter{i} {int.from_bytes(hexb(card[f'Counter{i}']), 'little')}")
+        if card.get(f"Tearing{i}"):
+            out.append(f"tearing{i} {hexb(card[f'Tearing{i}'])[:1].hex()}")
+    out += [f"mem {b.hex(' ')}" for b in mem]
+    return "\n".join(out) + "\n"
 
 
 def describe_any(path):

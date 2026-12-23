@@ -622,8 +622,8 @@ class Nfc(Target):
         super().open()
         self.cli.run(f"storage remove {self.FILE}", timeout=10)
         if not self.enter():
-            raise ValueError("this firmware's CLI has no `nfc` shell with a "
-                             "`dump`: no reader to hold a card to")
+            raise Lost("this firmware's CLI has no `nfc` shell with a "
+                       "`dump`: no reader to hold a card to")
 
     def close(self):
         try:
@@ -735,9 +735,8 @@ class Frames(Nfc):
         except OSError as e:
             self.sock.close()
             self.sock = None
-            raise ValueError("the device's NFC link is not free for the "
-                             f"fuzzer's card ({e}): is a card of `nfc --link` "
-                             "on it?") from None
+            raise Lost("the device's NFC link is not free for the fuzzer's "
+                       f"card ({e}): is a card of `nfc --link` on it?") from None
         self.sock.settimeout(None)
         self.thread = threading.Thread(target=self.serve, daemon=True)
         self.thread.start()
@@ -786,9 +785,9 @@ class Frames(Nfc):
             # link's does), the air recorded while the shell reads it
             self.rec.unlink(missing_ok=True)
             if self.env.mon(f"qom-set /machine/nfc record {self.rec}").strip():
-                raise ValueError("this emulator cannot record its NFC frames "
-                                 "(it was started by an older FlipperEmu): "
-                                 "no seeds for nfc-frames")
+                raise Lost("this emulator cannot record its NFC frames (it "
+                           "was started by an older FlipperEmu): no seeds for "
+                           "nfc-frames")
             try:
                 Nfc.feed(self, card.encode())
             except Lost:
@@ -802,8 +801,8 @@ class Frames(Nfc):
                 out.append(("\n".join(lines) + "\n").encode())
         self.rec.unlink(missing_ok=True)
         if not out:
-            raise ValueError("the firmware's `dump` asked the emulator's cards "
-                             "nothing: no seeds for nfc-frames")
+            raise Lost("the firmware's `dump` asked the emulator's cards "
+                       "nothing: no seeds for nfc-frames")
         return out
 
     def mutate(self, data, rng, other):

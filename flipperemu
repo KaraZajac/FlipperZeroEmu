@@ -1514,7 +1514,14 @@ def cmd_run(args):
         print(" ".join(qemu_cmd(dev, args, window, gauge)))
         return 0
     if not dev.sd.exists() and not args.no_sd:
-        dev.make_sd(dev.info().get("resources"))
+        resources = dev.info().get("resources")
+        if resources and not os.path.exists(resources):
+            print(f"[{dev.name}] the resources of its firmware are not at "
+                  f"{resources} any more: the card has none of its files "
+                  f"(`./flipperemu -d {dev.name} sd --resources FILE` makes it "
+                  "again from them)", flush=True)
+            resources = None
+        dev.make_sd(resources)
     manifest = label = None
     if args.update:
         if args.no_sd:
@@ -2493,45 +2500,95 @@ def snap_note(aside, load):
     os.replace(aside / "load.tmp", aside / "load.json")
 
 
-def snap_undo(dev, quiet=False):
+def snap_stuck(dev, e):
+    """Why the device's own files do not go back, and where they are"""
+    return (f"the device's own files, in {dev.dir / SNAP_ASIDE}, do not go "
+            f"back: {e.strerror or e}")
+
+
+def snap_undo(dev, quiet=False, hold=None):
     """A load that ended badly, or was killed, has the device's own files
     in a folder aside, and the snapshot's in their places: back with them.
-    (The folder's note has the names of the snapshot's files once all of
-    the device's own are aside, and not before: a load that got no further
-    than that has put nothing in their places, and what is still in the
-    device's folder is the device's.)
+    (The folder's note has the names of those of the snapshot's files that
+    the device had none of its own for, `extra`, once all of its own are
+    aside, and not before: a load that got no further than that has put
+    nothing in their places, and what is still in the device's folder is the
+    device's.)
 
-    This can be cut off itself, anywhere, and is done again then: the note
-    has only what the device had no file of its own for before the first of
-    them goes back, and none that is back is taken for the snapshot's."""
+    This can be cut off itself, anywhere, and is done again then; and it has
+    nothing to write, for a disk that is full.
+
+    hold: the lock of the load that ends here, which has it already."""
     aside = dev.dir / SNAP_ASIDE
-    try:
-        hold = snap_hold(aside)
-    except (FileNotFoundError, NotADirectoryError):
-        return
-    except BlockingIOError:
-        sys.exit(f"[{dev.name}] a snapshot is being loaded on it just now")
-    try:
+    if hold is None:
         try:
-            put = json.loads((aside / "load.json").read_text())
-        except (OSError, ValueError):
-            put = {}
-        own = [path for path in aside.iterdir()
-               if path.name not in ("load.json", "load.tmp")]
-        put["files"] = sorted({pathlib.Path(n).name for n in put.get("files")
-                               or []} - {path.name for path in own})
-        snap_note(aside, put)
-        for name in put["files"]:
-            (dev.dir / name).unlink(missing_ok=True)
-        for path in own:                # (in the place of the snapshot's)
-            os.replace(path, dev.dir / path.name)
-        shutil.rmtree(aside)
-    finally:
-        os.close(hold)
+            hold = snap_hold(aside)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except BlockingIOError:
+            sys.exit(f"[{dev.name}] a snapshot is being loaded on it just now")
+        try:
+            return snap_undo(dev, quiet, hold)
+        except OSError as e:
+            sys.exit(f"[{dev.name}] a load of a snapshot did not come to its "
+                     f"end, and {snap_stuck(dev, e)}")
+        finally:
+            os.close(hold)
+    try:
+        put = json.loads((aside / "load.json").read_text())
+    except (OSError, ValueError):
+        put = {}
+    own = [path.name for path in aside.iterdir()
+           if path.name not in ("load.json", "load.tmp")]
+    theirs = put.get("extra", put.get("files")) or []
+    if "extra" not in put and dev.flash.name in theirs:
+        # A launcher from before 2026-12-23 noted all of the snapshot's files.
+        # They go first, those with a file of the device's own last: once none
+        # of these is there, what is there of the others was put back by an
+        # undo that was cut off, and is the device's.
+        copies = [n for n in theirs if n in own and (dev.dir / n).exists()]
+        theirs = [n for n in theirs if n not in own] + copies if copies else []
+    for name in theirs:
+        (dev.dir / pathlib.Path(name).name).unlink(missing_ok=True)
+    for name in own:                    # (in the place of the snapshot's)
+        os.replace(aside / name, dev.dir / name)
+    shutil.rmtree(aside)
     if not quiet:
         print(f"[{dev.name}] a load of the snapshot {put.get('snapshot', '?')} "
               "did not come to its end: the device's files are as they were "
               "before it")
+
+
+def snap_go_on(dev, m):
+    """A device that a save has paused goes on, however the save went: None,
+    or why it does not, in words"""
+    own = None
+    try:
+        if m.s.fileno() < 0:            # (an answer did not come in time, and
+            if not dev.running():       # the monitor was closed for it)
+                return "the emulator has ended"
+            m = own = open_monitor(dev)
+        # (a save that was broken off: QEMU is at it still, and would stop the
+        # machine again at its end.  One that has ended is not touched)
+        m.cmd("migrate_cancel")
+        end = time.time() + 10
+        while time.time() < end and re.search(
+                r"Status: *(setup|active|device|cancelling)",
+                m.cmd("info migrate")):
+            time.sleep(0.05)
+        gdb = gdb_stub(m)
+        if gdb and gdb[1]:
+            return ("it stays paused: a gdb is on it, and `continue` there "
+                    "lets it go on")
+        m.cmd("qom-set /machine/panel paused false")
+        why = stopped(m)
+        return f"it does not go on: {still_text(dev, why)}" if why else None
+    except (OSError, SystemExit):
+        return (f"it may stand still yet: `./flipperemu -d {dev.name} "
+                "continue` lets it go on")
+    finally:
+        if own:
+            own.close()
 
 
 def snapshot_save(dev, name):
@@ -2577,11 +2634,11 @@ def snapshot_save(dev, name):
             shutil.rmtree(new)          # of a save that was killed
         new.mkdir(mode=0o700)
         try:
-            if not was:
-                m.cmd("qom-set /machine/panel paused true")
-                if stopped(m) != "paused":
-                    raise SnapshotError("the device did not pause")
             try:
+                if not was:
+                    m.cmd("qom-set /machine/panel paused true")
+                    if stopped(m) != "paused":
+                        raise SnapshotError("the device did not pause")
                 state = new / "state"
                 os.close(os.open(state, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
                                  0o600))
@@ -2604,21 +2661,14 @@ def snapshot_save(dev, name):
                     f.write(json.dumps(note, indent=2) + "\n")
             finally:
                 if not was:
-                    gdb = gdb_stub(m)
-                    if gdb and gdb[1]:
-                        stays = ("it stays paused: a gdb is on it, and "
-                                 "`continue` there lets it go on")
-                    else:
-                        m.cmd("qom-set /machine/panel paused false")
-                        why = stopped(m)
-                        if why:
-                            stays = f"it does not go on: {still_text(dev, why)}"
+                    stays = snap_go_on(dev, m)
             os.rename(new, final)
         except BaseException:
             shutil.rmtree(new, ignore_errors=True)
             raise
-    except SnapshotError as e:
-        sys.exit(f"[{dev.name}] no snapshot: {e}"
+    except (SnapshotError, OSError) as e:
+        sys.exit(f"[{dev.name}] no snapshot: "
+                 f"{getattr(e, 'strerror', None) or e}"
                  + (f".  And {stays}" if stays else ""))
     finally:
         m.close()
@@ -2712,6 +2762,36 @@ def snap_enter(dev, proc, snap, paused):
             m.close()
 
 
+def snap_give_up(dev, session, before, hold):
+    """The end of a load that went wrong: its emulator stops, and then the
+    device's own files go back.  None, or why they do not, in words"""
+    try:
+        if session:
+            session.stop()
+            session.tidy()
+    finally:
+        # A second Ctrl-C ends the wait for an emulator that is on its way
+        # out.  It writes the NVRAM there, by its name, into the device's own
+        # that would be back by then: so it is gone first, or nothing goes
+        # back (a third Ctrl-C) before the next command.
+        proc = session.proc if session else None
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if before is not None:
+            session.args = before
+        # (a QEMU that refuses a state leaves by exit(), sockets and all)
+        for stale in (dev.monitor, dev.panel_sock, dev.nfc_sock,
+                      dev.subghz_sock, dev.ble_sock, dev.gdb_sock):
+            stale.unlink(missing_ok=True)
+        try:
+            snap_undo(dev, quiet=True, hold=hold)
+            left = None
+        except OSError as e:
+            left = snap_stuck(dev, e)
+    return left
+
+
 def snapshot_load(args, dev, session=None):
     """`snapshot load`; or, with a session, the window's load into its own
     (Session.load()): its emulator stops once the snapshot is known to be
@@ -2796,24 +2876,25 @@ def snapshot_load(args, dev, session=None):
     aside = dev.dir / SNAP_ASIDE
     gone = dev.dir / (SNAP_ASIDE + ".old")
     shutil.rmtree(gone, ignore_errors=True)     # (a load killed at its end)
-    aside.mkdir(mode=0o700)
-    hold = snap_hold(aside)             # (no other command undoes this one)
-    load = {"snapshot": name}
-    snap_note(aside, load)
-    fresh = session is None
-    if fresh:
-        session = Session(dev, run, window)
-    else:
-        before = session.args           # (for a start after a failed load)
-        session.args, session.snapshot = run, None
-    done = False
-    try:
+    fresh, done, hold, why, left = session is None, False, None, None, None
+    before = None if fresh else session.args    # (for a start after a failed
+    try:                                        # load)
+        aside.mkdir(mode=0o700)
+        hold = snap_hold(aside)         # (no other command undoes this one)
+        load = {"snapshot": name}
+        snap_note(aside, load)
+        if fresh:
+            session = Session(dev, run, window)
+        else:
+            session.args, session.snapshot = run, None
         for path in put + [dev.uart_old]:
             if path.exists():
                 os.replace(path, aside / path.name)
         # from here on the files of these names in the device's folder are
-        # the snapshot's, and snap_undo() removes them
-        load["files"] = [path.name for path in put]
+        # the snapshot's.  snap_undo() puts the device's own in their places,
+        # and removes those that it had none for
+        load["extra"] = [path.name for path in put
+                         if not (aside / path.name).exists()]
         snap_note(aside, load)
         for path in put:
             if (snap / path.name).is_file():
@@ -2830,25 +2911,22 @@ def snapshot_load(args, dev, session=None):
                 os.replace(old, dev.uart_old)
                 break
         shutil.rmtree(gone)
-    except SnapshotError as e:
-        sys.exit(f"[{dev.name}] the snapshot {name} is not loaded: {e}.  "
-                 "The device is as it was")
+    except (SnapshotError, OSError) as e:
+        if done:
+            raise
+        why = getattr(e, "strerror", None) or e
     finally:
-        if not done:
-            session.stop()
-            session.tidy()
-            if not fresh:
-                session.args = before
-            # (a QEMU that refuses a state leaves by exit(), sockets and all)
-            for stale in (dev.monitor, dev.panel_sock, dev.nfc_sock,
-                          dev.subghz_sock, dev.ble_sock, dev.gdb_sock):
-                try:
-                    stale.unlink()
-                except FileNotFoundError:
-                    pass
-        os.close(hold)
-        if not done:
-            snap_undo(dev, quiet=True)
+        try:
+            if not done:
+                left = snap_give_up(dev, session, before, hold)
+                if left and not why:    # (another exception is on its way)
+                    print(f"[{dev.name}] {left}", file=sys.stderr)
+        finally:
+            if hold is not None:
+                os.close(hold)
+    if why:
+        sys.exit(f"[{dev.name}] the snapshot {name} is not loaded: {why}.  "
+                 + (f"And {left}" if left else "The device is as it was"))
     if "pty" in (run.usb, run.lpuart, run.serial):
         usb_helpers(dev, session.proc, run.usb, None)
     print(f"[{dev.name}] loaded: "
@@ -4690,22 +4768,23 @@ def cmd_fuzz(args):
                "is told that got somewhere new"))
     seconds = args.seconds if args.seconds is not None else \
         (None if args.runs else 60.0)
+    ended = False
     try:
         fz.run(seconds, args.runs, replay)
-    except fe_fuzz.Lost as e:
+    except fe_fuzz.Lost as e:           # (what it found is said yet)
         try:
             target.close()
         except (OSError, fe_fuzz.Lost):
             pass
         tell(f"stopped: {e}")
-        return 2
+        ended = True
     except KeyboardInterrupt:
         try:
             target.close()
         except (OSError, fe_fuzz.Lost):
             pass
         tell("stopped by hand")
-    if replay is not None:
+    if replay is not None and not ended:
         tell(f"{len(replay)} inputs again: " + (
             "; ".join(f"{k} ({n} times)" for k, n in fz.kinds.items())
             if fz.kinds else "no crash and no hang"))
@@ -4715,7 +4794,7 @@ def cmd_fuzz(args):
         tell(f"each kind's first three are in {out / 'crashes'}/, with the "
             "inputs before them: `fuzz " + args.target + " --replay FOLDER` "
             "gives one's to the firmware again")
-    return 1 if fz.kinds else 0
+    return 2 if ended else 1 if fz.kinds else 0
 
 
 def cmd_gdb(args):
@@ -6433,9 +6512,10 @@ def app_close(dev, cli):
     except (fe_apps.Restarted, TimeoutError) as e:
         # a release build starts again after a crash, a debug build halts
         halt = None if isinstance(e, fe_apps.Restarted) else firmware_halt(dev)
-        if isinstance(e, TimeoutError) and not halt:
-            raise
         crash = log_trouble(dev.uart, mark)[1] if mark is not None else None
+        if isinstance(e, TimeoutError) and not halt and not crash:
+            raise                       # (with one it is on its way back: a
+            # busy computer takes longer for that than the CLI is waited for)
         # its log has no report of a crash that came in the middle of another
         # thread's line; a release build has the reason in a register then
         fault = None if crash or halt else firmware_fault(dev)
@@ -7133,7 +7213,7 @@ def cmd_nfc(args):
                 held = qom_get(m, "/machine/nfc", "card")
             finally:
                 m.close()
-        except ConnectionError:
+        except OSError:
             pass
         if held:
             print(f"[{dev.name}] note: a card is in the field already ({held}); the "
@@ -7669,7 +7749,7 @@ def cmd_info(args):
     info = dev.info()
     print(f"device   : {dev.name} ({dev.dir})")
     for k in ("firmware", "source", "flashed", "bytes", "resources"):
-        if k in info:
+        if info.get(k) is not None:
             print(f"{k:9}: {info[k]}")
     print(f"flash    : {'yes' if dev.flash.exists() else 'no'}")
     print(f"sd card  : {'yes' if dev.sd.exists() else 'no'}")

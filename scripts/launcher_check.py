@@ -182,6 +182,26 @@ def firmware(L, work):
           dev.info().get("resources") is None and
           dev.info()["firmware"] == "good.dfu", f"{got!r}\n{out}")
 
+    _, out = command(L, "-d", "flash", "info")
+    check("... which `info` does not name: there are none",
+          "good.dfu" in out and "resources" not in out, out)
+
+    dev, made = new_device(L, "gone", flash=old), []
+    dev.save_info(firmware="x", resources=str(work / "gone.tgz"))
+
+    class Session:
+        def __init__(self, *_):
+            pass
+        start = signals = front = lambda self, **_: 0
+    with instead(L, QEMU=pathlib.Path(sys.executable), Session=Session), \
+            instead(L.Device, make_sd=lambda self, r=None, **_: made.append(r)):
+        got, out = command(L, "-d", "gone", "run", "--headless", "--serial",
+                           "null")
+    check("run of a device whose card and whose firmware's resources are gone: "
+          "a card without them, and how to have them on it",
+          got == 0 and made == [None] and "sd --resources" in out,
+          f"{got!r} {made} {out}")
+
     dev = new_device(L, "print", flash=old)
     dev.save_info(firmware="the old one")
     with instead(L, QEMU=pathlib.Path(sys.executable)):
@@ -263,9 +283,11 @@ class Cut(KeyboardInterrupt):
     """Where a stand-in cuts a command off"""
 
 
-def killed_load(L, name):
+def killed_load(L, name, before=False):
     """A device whose snapshot load was killed: its own files aside, and the
-    snapshot's in their places; one of them the device had no file for"""
+    snapshot's in their places; one of them the device had no file for, and
+    the load's note has that one's name (before: a launcher from before
+    2026-12-23 noted all of them)"""
     own = {"flash.img": b"own flash", "sd.img": b"own card",
            "nvram.bin": b"own nvram", "enclave.keys": b"own keys"}
     dev = new_device(L, name)
@@ -276,7 +298,8 @@ def killed_load(L, name):
         (dev.dir / file).write_bytes(b"the snapshot's")
     (dev.dir / "spi-PA4.bin").write_bytes(b"the snapshot's")
     (aside / "load.json").write_text(json.dumps(
-        {"snapshot": "s", "files": [*own, "spi-PA4.bin"]}) + "\n")
+        {"snapshot": "s", **({"files": [*own, "spi-PA4.bin"]} if before else
+                             {"extra": ["spi-PA4.bin"]})}) + "\n")
     return dev, own
 
 
@@ -286,7 +309,7 @@ def files_of(dev):
 
 def undo(L, work):
     # every call that changes the folder is where it may be cut off
-    left, wrong, cuts = [0], [], 0
+    left = [0]
 
     def count(real):
         def call(*args, **kw):
@@ -295,23 +318,62 @@ def undo(L, work):
                 raise Cut
             return real(*args, **kw)
         return call
-    while True:
-        dev, own = killed_load(L, "undo")
-        cuts += 1
-        left[0] = cuts
-        with instead(os, replace=count(os.replace), unlink=count(os.unlink),
-                     rmdir=count(os.rmdir)):
+    for before in (False, True):
+        wrong, cuts = [], 0
+        while True:
+            dev, own = killed_load(L, "undo", before)
+            cuts += 1
+            left[0] = cuts
+            with instead(os, replace=count(os.replace), unlink=count(os.unlink),
+                         rmdir=count(os.rmdir)):
+                got, _ = said(L.snap_undo, dev)
+            if not isinstance(got, Cut):
+                break
             got, _ = said(L.snap_undo, dev)
-        if not isinstance(got, Cut):
-            break
+            if got is not None or files_of(dev) != own or \
+                    (dev.dir / L.SNAP_ASIDE).exists():
+                wrong.append((cuts, got, files_of(dev)))
+        check("the undo of a load that was cut off can be cut off itself, at "
+              f"any of its {cuts - 1} steps, and the next one has the "
+              "device's own files back, and nothing of the snapshot's"
+              + (" (with an older launcher's note)" if before else ""),
+              cuts > 6 and not wrong and files_of(dev) == own, wrong)
+
+    def full(*_, **__):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    for before in (False, True):
+        dev, own = killed_load(L, "full", before)
+        with instead(pathlib.Path, write_text=full, write_bytes=full), \
+                instead(L, snap_note=full):
+            got, _ = said(L.snap_undo, dev)
+        check("... and it does on a disk that is full, which is what a load "
+              "may end with" + (" (with an older launcher's note)" if before
+                                else ""),
+              got is None and files_of(dev) == own, f"{got!r} {files_of(dev)}")
+
+    # the older launcher's undo removed all that its note has, and then moved
+    # the device's own back: cut off there, after so many of them
+    wrong = []
+    for moved in range(5):
+        dev, own = killed_load(L, "older", True)
+        aside = dev.dir / L.SNAP_ASIDE
+        for name in (*own, "spi-PA4.bin"):
+            (dev.dir / name).unlink()
+        for name in list(own)[:moved]:
+            os.replace(aside / name, dev.dir / name)
         got, _ = said(L.snap_undo, dev)
-        if got is not None or files_of(dev) != own or \
-                (dev.dir / L.SNAP_ASIDE).exists():
-            wrong.append((cuts, got, files_of(dev)))
-    check("the undo of a load that was cut off can be cut off itself, at any "
-          f"of its {cuts - 1} steps, and the next one has the device's own "
-          "files back, and nothing of the snapshot's",
-          cuts > 6 and not wrong and files_of(dev) == own, wrong)
+        if got is not None or files_of(dev) != own:
+            wrong.append((moved, got, files_of(dev)))
+    # (one of 2026-12-23 made the note the extra files' alone, first)
+    dev, own = killed_load(L, "older", True)
+    (dev.dir / L.SNAP_ASIDE / "load.json").write_text(
+        '{"snapshot": "s", "files": ["spi-PA4.bin"]}\n')
+    got, _ = said(L.snap_undo, dev)
+    if got is not None or files_of(dev) != own:
+        wrong.append(("between", got, files_of(dev)))
+    check("the undo of an older launcher that was cut off is ended by this "
+          "one, with none of the files lost that were back already", not wrong,
+          wrong)
 
     dev, own = killed_load(L, "after")
     fw = work / "firmware" / "good.dfu"
@@ -347,6 +409,185 @@ def undo(L, work):
           "says so; one whose launcher is gone is",
           ends(got, "is being loaded") and kept and again is None and
           files_of(dev) == own, f"{got!r} {again!r}")
+
+
+def load(L, work):
+    """`snapshot load`, where it goes wrong at one point or another, and an
+    emulator that is a stand-in"""
+    import hashlib
+    kept = ("flash.img", "sd.img", "nvram.bin", "enclave.keys")
+
+    def device():
+        dev = new_device(L, "load")
+        for name in kept:
+            (dev.dir / name).write_bytes(b"own " + name.encode())
+        dev.save_info(firmware="own")
+        snap = dev.snapshots / "s"
+        snap.mkdir(parents=True)
+        for name in (*kept, "firmware.elf", "device.json"):
+            (snap / name).write_bytes(b"{}" if name == "device.json" else
+                                      b"the snapshot's")
+        (snap / "state").write_bytes(b"state")
+        (snap / "snapshot.json").write_text(json.dumps(
+            {"name": "s", "at": 1, "machine": {}, "emulator": {"sha256": "x"},
+             "state": hashlib.sha256(b"state").hexdigest()}))
+        return dev, files_of(dev)
+
+    class Session:
+        wrong, alive = {}, [False]
+
+        def __init__(self, dev, run, window):
+            def gone(*_):
+                # (what QEMU writes as it goes, by its name)
+                if self.alive[0]:
+                    dev.nvram.write_bytes(b"the loaded machine's")
+                self.alive[0] = False
+            self.args, self.snapshot = run, None
+            self.proc = types.SimpleNamespace(
+                pid=1, poll=lambda: None if self.alive[0] else 0,
+                kill=lambda: self.alive.__setitem__(0, False), wait=gone)
+
+        def do(name):
+            def method(self, **_):
+                if name in self.wrong:
+                    raise self.wrong[name]
+                return 0
+            return method
+        start, stop, tidy, signals, front = map(
+            do, ("start", "stop", "tidy", "signals", "front"))
+
+    note, copy = L.snap_note, L.copy_file
+    full = OSError(errno.ENOSPC, "No space left on device")
+    copied = []
+
+    def fails_third(src, dst):
+        copied.append(dst)
+        if len(copied) == 3:
+            raise full
+        copy(src, dst)
+
+    def never(aside, load):
+        raise full
+    ways = {
+        "its emulator does not start, and does not stop": (
+            {"start": L.SnapshotError("refused"), "stop": RuntimeError("stuck")},
+            {}),
+        "its emulator refuses the state": (
+            {"signals": L.SnapshotError("refused its state")}, {}),
+        "the disk is full after two of its files": (
+            {}, {"copy_file": fails_third}),
+        "the disk is full before the first": ({}, {"snap_note": never}),
+    }
+    stand = dict(QEMU=pathlib.Path(sys.executable), Session=Session,
+                 emulator_build=lambda *a: {"sha256": "x", "built": ""},
+                 snap_enter=lambda *a: None, run_note=lambda *a, **k: None,
+                 usb_helpers=lambda *a: None, pick_window=lambda args: "none")
+    words = ("-d", "load", "snapshot", "load", "s", "--headless")
+    for what, (wrong, more) in ways.items():
+        dev, had = device()
+        Session.wrong, Session.alive[0] = wrong, True
+        with instead(L, **stand), instead(L, **more):
+            got, out = command(L, *words)
+        lock, _ = said(L.snap_undo, dev)
+        check(f"a load that goes wrong ({what}): the device is as it was, and "
+              "nothing keeps the next command out",
+              isinstance(got, (SystemExit, RuntimeError)) and
+              files_of(dev) == had and lock is None and
+              not (dev.dir / L.SNAP_ASIDE).exists() and
+              (what[:3] == "its" or ends(got, "No space left", "as it was")),
+              f"{got!r} {lock!r} {files_of(dev)}")
+    # Ctrl-C, and another one while the emulator is on its way out
+    dev, had = device()
+    Session.wrong = {"signals": KeyboardInterrupt(), "stop": KeyboardInterrupt()}
+    Session.alive[0] = True
+    with instead(L, **stand):
+        got, out = command(L, *words)
+        # (it is told to go already, and writes the NVRAM as it does)
+        if Session.alive[0]:
+            dev.nvram.write_bytes(b"the loaded machine's")
+    check("... and Ctrl-C twice: the emulator is gone before the device's own "
+          "files are back, and writes into none of them",
+          got == 130 and files_of(dev) == had and not Session.alive[0],
+          f"{got!r} {files_of(dev)}")
+
+    def stuck(*_, ignore_errors=False, **__):
+        if not ignore_errors:
+            raise OSError(errno.EROFS, "Read-only file system")
+    dev, had = device()
+    Session.wrong = {"start": L.SnapshotError("refused")}
+    with instead(L, **stand), instead(shutil, rmtree=stuck):
+        got, out = command(L, *words)
+    check("... and where the device's own files do not go back, that is said, "
+          "and where they are",
+          ends(got, "not loaded: refused", "do not go back", L.SNAP_ASIDE,
+               "Read-only"), repr(got))
+    shutil.rmtree(dev.dir / L.SNAP_ASIDE, ignore_errors=True)
+    with instead(L, **stand), instead(pathlib.Path, mkdir=stuck):
+        got, _ = said(L.snapshot_load, *loading(L, words, dev))
+    check("... and where there is no room for the folder aside: a sentence, "
+          "and the device is as it was",
+          ends(got, "not loaded", "Read-only", "as it was") and
+          files_of(dev) == had, repr(got))
+
+    Session.wrong, Session.alive[0] = {}, True
+    dev, had = device()
+    with instead(L, **stand):
+        got, out = command(L, *words)
+    now = files_of(dev)
+    check("... and one that goes right has the snapshot's files in their "
+          "places, and nothing aside",
+          got == 0 and all(now.get(n) == b"the snapshot's" for n in
+                           (*kept, "firmware.elf")) and
+          [p.name for p in dev.dir.iterdir() if p.is_dir()] == ["snapshots"],
+          f"{got!r} {out} {now}")
+
+
+def loading(L, words, dev):
+    """What `flipperemu WORDS` calls its command with: (the arguments, the
+    device)"""
+    kept = []
+    with instead(L, cmd_snapshot=lambda args: kept.append(args) or 0):
+        command(L, *words)
+    return kept[0], dev
+
+
+def save(L, work):
+    """`snapshot save`, of an emulator that gives no answer in the middle"""
+    dev = new_device(L, "save", flash=b"flash", sd=b"card")
+    paused, opened = [False], []
+
+    class Line(Asked):
+        def __init__(self):
+            super().__init__()
+            self.open = True
+            self.s = types.SimpleNamespace(
+                fileno=lambda: 3 if self.open else -1)
+            opened.append(self)
+
+        def cmd(self, line):
+            if not self.open:
+                raise ConnectionError("closed")
+            super().cmd(line)
+            if "paused" in line:
+                paused[0] = line.endswith("true")
+            if line.startswith("migrate -d"):
+                self.open = False
+                raise TimeoutError("the emulator has not answered in 20 s")
+            return ""
+    with instead(L.Device, running=lambda self: True), \
+            instead(L, open_monitor=lambda d: Line(), gdb_stub=lambda m: None,
+                    run_noted=lambda *a: {"pid": 1, "machine": {}},
+                    qom_get=lambda *a: "", emulator_build=lambda *a: {},
+                    stopped=lambda m: "paused" if paused[0] else ""):
+        got, _ = command(L, "-d", "save", "snapshot", "save", "s")
+    check("a save whose emulator gives no answer: said, the Flipper goes on, "
+          "and nothing of the save is left",
+          ends(got, "no snapshot", "not answered") and not paused[0] and
+          len(opened) == 2 and not list(dev.snapshots.iterdir()) and
+          # (what QEMU still writes of it is broken off first)
+          [w.split()[0] for w in opened[1].lines] == [
+              "migrate_cancel", "info", "qom-set"],
+          f"{got!r} {paused} {[o.lines for o in opened]}")
 
 
 def copies(L, work):
@@ -531,6 +772,22 @@ def talking(L, work):
               "letters, ASCII's or not",
               got == ["answer to info status.", "file:/home/Zo\u00eb/card.txt"],
               got)
+        real = m.s
+
+        class Cut:
+            """Its socket, where Ctrl-C comes as the answer is waited for"""
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def recv(self, n):
+                raise KeyboardInterrupt
+        m.s = Cut()
+        ends_there = [said(m.cmd, "info status")[0], said(m.cmd, "more")[0]]
+        check("Ctrl-C while an answer is waited for: the next command does not "
+              "take that answer for its own",
+              isinstance(ends_there[0], KeyboardInterrupt) and
+              isinstance(ends_there[1], ConnectionError), ends_there)
+        m = fe_monitor.Monitor(path)
         lines.clear()
         long = [said(m.cmd, line)[0] for line in
                 ("x" * 4096, "a\nmigrate file:x", "a\rmigrate file:x")]
@@ -581,6 +838,13 @@ def signals(L, work):
         check("a short infrared signal goes to the emulator in its line",
               got == 0 and short.startswith("qom-set /machine/ir rx 9000,4500,"),
               short[:80])
+        import fe_nfc_link
+        with instead(fe_nfc_link, run=lambda *a: 0), \
+                instead(Ear, cmd=lambda self, line: (_ for _ in ()).throw(
+                    TimeoutError("no answer"))):
+            got, _ = command(L, "-d", "air", "nfc", "--link", "log")
+        check("a card on the NFC link does not wait for a word on the card "
+              "that may be there already", got == 0, repr(got))
         got, out = command(L, "-d", "air", "ir", "NEC", "4", "8", "--repeat",
                            "30")
         long = told.pop()
@@ -792,6 +1056,19 @@ def apps(L, work):
           in out, f"{got!r} {out}")
 
 
+    def late(*_, **__):
+        with open(dev.uart, "ab") as f:
+            f.write(b"\r\n\x1b[0;31m[CRASH][NfcWorker] furi_check failed\r\n")
+        raise TimeoutError("the CLI was not done with `loader close`")
+    with instead(L, firmware_halt=lambda d: None), \
+            instead(fe_apps, close=late):
+        got, _ = said(L.app_close, dev, cli)
+    check("app --close, where the firmware crashes and takes longer than the "
+          "CLI is waited for to start again: the reason, not that it is late",
+          isinstance(got, fe_apps.AppError) and "furi_check failed" in str(got)
+          and "has started again" in str(got), repr(got))
+
+
 def back(L, work):
     """The fuzzer's wait for a firmware that crashed"""
     dev = new_device(L, "back")
@@ -951,6 +1228,10 @@ def nfc(L, work):
     check("a dump that is none, or is damaged, or lacks a page: said",
           all(isinstance(e, ValueError) for e in bad),
           [repr(e)[:90] for e in bad])
+    got = pm3({"FileType": "iclass", "Card": {}, "blocks": {"0": "00" * 8}})
+    check("... and one of a card that is not done here says which are",
+          isinstance(got, ValueError) and "'iclass' is not supported" in
+          str(got) and "mfcard" in str(got), got)
 
 
 def keys(L, work):
@@ -1391,6 +1672,22 @@ def window(L, work):
             win.save_image(picture, "screen")
         check("a picture saved under a name without .png is one",
               (home / "picture.png").exists(), sorted(os.listdir(home)))
+        before, asked = (home / "picture.png").read_bytes(), []
+        picture = picture.scaled(16, 16)
+        kept = []
+        for answer in (QtWidgets.QMessageBox.No, yes):
+            names = [str(home / "picture"), str(home / "other")]
+            with instead(QtWidgets.QFileDialog, getSaveFileName=lambda *a, **k: (
+                    names.pop(0), "")), \
+                    instead(QtWidgets.QMessageBox, question=lambda *a, **k: (
+                        asked.append(a[2]), answer)[1]):
+                win.save_image(picture, "screen")
+            kept.append((home / "picture.png").read_bytes() == before)
+        check("... and one that is there under that name is replaced only when "
+              "the answer is yes; a no is for another name",
+              kept == [True, False] and len(asked) == 2 and
+              "is there already" in asked[0] and
+              (home / "other.png").exists(), f"{kept} {asked}")
 
         remote = home / "tv.ir"
 
@@ -1426,12 +1723,12 @@ def window(L, work):
     phone.close()
 
 
-PARTS = {"firmware": firmware, "cards": cards, "undo": undo, "copies": copies,
-         "stop": stop, "pins": pins, "monitor": talking, "signals": signals,
-         "port": port, "slot": slot, "update": update, "apps": apps,
-         "back": back, "remotes": remotes, "nfc": nfc, "keys": keys,
-         "recordings": recordings, "python": old_python, "fuzz": fuzz,
-         "tools": tools, "window": window}
+PARTS = {"firmware": firmware, "cards": cards, "undo": undo, "load": load,
+         "save": save, "copies": copies, "stop": stop, "pins": pins,
+         "monitor": talking, "signals": signals, "port": port, "slot": slot,
+         "update": update, "apps": apps, "back": back, "remotes": remotes,
+         "nfc": nfc, "keys": keys, "recordings": recordings,
+         "python": old_python, "fuzz": fuzz, "tools": tools, "window": window}
 
 
 def main():

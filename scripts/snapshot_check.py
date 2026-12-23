@@ -649,7 +649,7 @@ def killed_checks(b, timeout):
         check("a load whose launcher is killed with the snapshot's files in "
               "place: the next `run` says so, and starts the device as it "
               "was before that load",
-              "sd.img" in (put.get("files") or []) and ok
+              "extra" in put and ok
               and "a load of the snapshot second did not come to its end"
               in text and "snap_kept" in seen and not aside.exists(),
               f"{put} {text} {sorted(seen)}")

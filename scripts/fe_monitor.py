@@ -97,7 +97,7 @@ class Monitor:
                 if not chunk:
                     raise ConnectionError(f"{self.path}: the emulator is gone")
                 buf += chunk
-        except OSError:
+        except BaseException:           # (Ctrl-C too)
             self.s.close()
             raise
         return buf.decode(errors="replace")

@@ -2340,6 +2340,22 @@ class MainWindow(QtWidgets.QMainWindow):
                                        if folder else []),
                      then=self.app_done, limit=W.COPY_MS)
 
+    def ask_save(self, title, start, kinds, ending):
+        """A name to save something under, or ''.  The dialog asks before it
+        gives one that is taken; one that gets its ending here, this does,
+        and a no is for another name"""
+        while True:
+            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, title, start,
+                                                            kinds)
+            if not path or os.path.splitext(path)[1]:
+                return path
+            path += ending
+            if not os.path.exists(path) or QtWidgets.QMessageBox.question(
+                    self, title, f"{path} is there already. Replace it?") \
+                    == QtWidgets.QMessageBox.Yes:
+                return path
+            start = path
+
     def save_screen(self):
         self.save_image(self.view.lcd_picture(4), "screen")
 
@@ -2350,11 +2366,8 @@ class MainWindow(QtWidgets.QMainWindow):
         start = os.path.join(self.settings.get("dir/shots",
                                                os.path.expanduser("~")),
                              f"{self.name}-{what}-{time.strftime('%H%M%S')}.png")
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save a picture", start, "PNG (*.png)")
+        path = self.ask_save("Save a picture", start, "PNG (*.png)", ".png")
         if path:
-            if not os.path.splitext(path)[1]:
-                path += ".png"
             self.settings.set("dir/shots", os.path.dirname(path))
             if image.save(path):
                 self.statusBar().showMessage(f"Saved {path}", 5000)
@@ -2382,12 +2395,9 @@ class MainWindow(QtWidgets.QMainWindow):
         start = os.path.join(self.settings.get("dir/shots",
                                                os.path.expanduser("~")),
                              f"{self.name}-screen-{time.strftime('%H%M%S')}.gif")
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, f"Save the recording ({rec.seconds():.0f} s)", start,
-            "GIF (*.gif)")
+        path = self.ask_save(f"Save the recording ({rec.seconds():.0f} s)",
+                             start, "GIF (*.gif)", ".gif")
         if path:
-            if not os.path.splitext(path)[1]:
-                path += ".gif"
             self.settings.set("dir/shots", os.path.dirname(path))
             self.save_recording(rec, path)
         else:
@@ -2892,12 +2902,9 @@ class MainWindow(QtWidgets.QMainWindow):
         start = os.path.join(self.settings.get("dir/shots",
                                                os.path.expanduser("~")),
                              f"{self.name}-pins-{time.strftime('%H%M%S')}.vcd")
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Record what the pins do, to a file", start,
-            "Value change dump (*.vcd)")
+        path = self.ask_save("Record what the pins do, to a file", start,
+                             "Value change dump (*.vcd)", ".vcd")
         if path:
-            if not os.path.splitext(path)[1]:
-                path += ".vcd"
             self.settings.set("dir/shots", os.path.dirname(path))
             self.start_pin_record(path)
 
@@ -2936,12 +2943,9 @@ class MainWindow(QtWidgets.QMainWindow):
         start = os.path.join(self.settings.get("dir/shots",
                                                os.path.expanduser("~")),
                              f"{self.name}-i2c-{time.strftime('%H%M%S')}.txt")
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Record what goes over the I2C bus, to a file", start,
-            "Text (*.txt)")
+        path = self.ask_save("Record what goes over the I2C bus, to a file",
+                             start, "Text (*.txt)", ".txt")
         if path:
-            if not os.path.splitext(path)[1]:
-                path += ".txt"
             self.settings.set("dir/shots", os.path.dirname(path))
             self.start_i2c_record(path)
 
