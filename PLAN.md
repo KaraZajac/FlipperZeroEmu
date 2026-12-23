@@ -1189,7 +1189,10 @@ TIM2 input capture (M4's IR receiver) is the same mechanism Sub-GHz async RX use
     - ☐ The same for the other ways in: the BLE stack's commands and the USB host's
           descriptors (both CPU1's to write), the lines of the links (`nfc.sock`,
           `ble.sock`, `subghz.sock`), USB/IP's requests
-    - ☐ A review like it of the launcher and `scripts/`
+    - ☑ A review like it of the launcher and `scripts/` (2026-12-23):
+          `scripts/launcher_check.py`, with no firmware and no emulator, 114 checks in
+          some fifteen seconds. Fifty-one faults, eight of which could lose files of
+          the user's, are fixed (BRINGUP_LOG 206)
 - ☐ Upstream the twenty-five QEMU patches (0004: open-drain GPIO lines, 2026-11-08;
       0005: register reads without the big lock under TCG, 2026-11-10; 0006 to 0009: a
       chardev's log file, the UART's reception, a byte no receiver took, an EEPROM's

@@ -1149,6 +1149,7 @@ class Driver:
         w = self.win
         acts = {a.text(): a for a in w.menu_bluetooth.actions()}
         acts["Settings > Bluetooth on the Flipper"].trigger()
+        self.settle()                   # (it is open: `app` says so)
         self.spin(2.0)
         self.hold(Qt.Key_Right, 150)    # On
         self.spin(0.5)

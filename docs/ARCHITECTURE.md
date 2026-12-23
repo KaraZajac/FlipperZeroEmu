@@ -978,8 +978,9 @@ captured into CCR2, and a rising edge into CCR1, which also resets the counter. 
 the end-of-signal timeout.
 
 The IR receiver (`/machine/ir`) drives PA0 and TIM2 TI1, idling high and going low for a
-mark. Writing durations to its `rx` property plays them. On silicon the capture
-interrupt is serviced long before the next edge. Here the main loop can fire late, and
+mark. Writing durations to its `rx` property plays them, or `file:PATH` with them in it:
+a line of QEMU's monitor ends at 4095 characters, some 950 durations. On silicon the
+capture interrupt is serviced long before the next edge. Here the main loop can fire late, and
 the vCPU can lag: virtual time follows the host clock even while the vCPU thread is
 descheduled. So each edge waits until the firmware has *read* the previous capture
 register (up to 250 ms). The flag alone isn't enough, because the ISR clears it before
@@ -2566,15 +2567,21 @@ by `exit()`, its sockets still in the device's folder: the launcher removes them
 any failure it removes the snapshot's files from the device's places and moves the
 device's own back: the device is as it was, byte for byte. The folder aside has a note
 for that, `load.json`, in two steps. It has the snapshot's name from the start, and
-the names of the files that are the snapshot's only once all of the device's own are
-aside. An undo of a load that got no further than moving removes nothing, and what is
-still in the device's folder is the device's. At the end of a load that went well the
-folder is renamed before it is removed, so a kill in that last moment undoes nothing.
+once all of the device's own files are aside, `extra`: the names of those of the
+snapshot's files that the device had none of its own for. An undo removes these, and
+puts the device's own in the places of the others. So it has nothing to write, on a disk
+that is full, and one that is cut off itself is ended by the next. (A launcher from
+before 2026-12-23 noted all of the snapshot's names, as `files`; such a note is read
+too.) An undo of a load that got no further than moving removes nothing, and what is
+still in the device's folder is the device's. While a load is under way its launcher
+holds a lock on the folder, and no other command undoes it. At the end of a load that
+went well the folder is renamed before it is removed, so a kill in that last moment
+undoes nothing.
 A launcher that is killed with SIGKILL in a load's middle cannot undo: the snapshot's
 files are in the device's places then, and an emulator may stand there, loaded and
-still. `stop` ends it, and the next `run` or `snapshot load` moves the device's own
-files back before it does anything else, and says so. What was written to the stopped
-device in between (a `push` into the card's image) goes with that undo.
+still. `stop` ends it, and the next command that works with the device's files (`run`,
+`flash`, `sd`, `push`, `snapshot load`) moves the device's own back before it does
+anything else, and says so.
 
 What a load does not ask: it replaces what the device had since the save, with no
 question. A snapshot of the device as it is now is one `snapshot save` before it.

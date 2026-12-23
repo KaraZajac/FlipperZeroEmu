@@ -1025,8 +1025,17 @@ made up: a GPIO port's registers a byte and two bytes wide, the low-power timer 
 2^32 ticks, MIFARE Classic's access conditions, an NTAG's password, 60000 random frames
 for each kind of NFC card, every configuration of a T5577, the Bluetooth stack's
 database. It builds the models' own source into small programs with the compiler's
-memory checker, which stops at every access outside of an array (44 checks, some twenty
+memory checker, which stops at every access outside of an array (45 checks, some twenty
 seconds; clang, or gcc with libasan).
+
+`scripts/launcher_check.py` does the same for the launcher and the tools, with no
+firmware and no emulator: what a run that goes well does not come to. A firmware or an
+archive for the card that is cut short; a snapshot's load that was killed, and its undo
+that is cut off at every one of its steps; an answer of the emulator's that comes too
+late; a shared `.nfc`, `.ir` or `.sub` file with a line that is missing, damaged, or made
+to use up the memory (1330 such card files); the window with a launcher that only takes
+notes. 114 checks in some fifteen seconds; PART after it runs one group of them
+(`scripts/launcher_check.py nfc`, `--help` has their names).
 
 Every check has a time limit, about three times its longest run here (ten to twenty
 minutes for most, 40 for the window check and 45 for the update check). A check that hangs says so when it runs out: a FAIL, where
@@ -1267,7 +1276,7 @@ the official one sets the default, the other three set none, and the log is sile
 from then on. `update` says when the level is another than before, with the
 command that sets it again (`log --set-level`). If the level hides the updater's steps
 when you start, it gets `info` for as long as it works, so that an error on its screen
-is seen.
+is seen; an updater that leaves the level alone has the old one put back after it.
 
 An updater also unpacks its package's resources to the card, and the Sub-GHz keystores
 among them are encrypted with a real Flipper's key, which the emulator does not have:
@@ -1983,7 +1992,8 @@ silence. The emulated machine stops while each frame makes the round trip.
 
 A dump is the client's JSON: `hf mf autopwn` or `hf mf dump` for MIFARE Classic Mini, 1K
 and 4K (FileType `mfcard`, `mfc v2`, `mfc v3`), and `hf mfu dump` for Ultralight and NTAG
-(`mfu`, with version, signature and counters). `scripts/nfc_link_check.py DEVICE` checks
+(`mfu`, with version, signature and counters; an Ultralight C with its key, if the
+client had it). `scripts/nfc_link_check.py DEVICE` checks
 all of it with no Proxmark3. It converts dumps, then relays through a simulated Proxmark3
 (`scripts/fe_pm3.py sim`), for both firmware generations. The relay is written from the
 Proxmark3 firmware's source and checked against that simulation. It has not met a real
@@ -3471,8 +3481,9 @@ clock `m41t80`, the `isl69259` family, `i2c-echo`): such a device is as new afte
 load, and the save says so.
 
 If the launcher is killed outright in a load's middle (`kill -9`), the device has the
-snapshot's files in the places of its own. `./flipperemu stop`, and the next `run` or
-`snapshot load` puts the device's own files back before anything else, and says so.
+snapshot's files in the places of its own. `./flipperemu stop`, and the next command
+that works with the device's files (`run`, `flash`, `sd`, `push`, `snapshot load`) puts
+its own back before anything else, and says so.
 
 `status` says which snapshot a run began at (`snapshot : the run began at menu (saved
 …)`, and `"snapshot"` in `--json`). In the window, Device > Save a snapshot… saves one
@@ -3781,7 +3792,8 @@ scripts/               setup_qemu.sh, fetch_firmware.py, make_sdcard.py, fe_moni
                        screen as a GIF), fe_usbip.py, fe_u2f.py (a U2F host
                        over USB/IP), fe_msc.py (a USB drive's host over
                        USB/IP), usbip_attach.py, fe_gui.py (the window: fe_gui_view.py,
-                       fe_gui_link.py, fe_gui_widgets.py, fe_gui_ble.py), smoke_test.py,
+                       fe_gui_link.py, fe_gui_widgets.py, fe_gui_ble.py), fe_text.py
+                       (text files that people share), smoke_test.py,
                        *_check.py
 devices/ firmware/ build/ third_party/    generated, git-ignored
 ```

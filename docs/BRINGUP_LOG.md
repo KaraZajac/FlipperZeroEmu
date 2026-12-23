@@ -6990,6 +6990,124 @@ big lock, entry 92).
       41). Neither is a run on a Mac: that is still to do, on an Intel one for
       the first.
 
+206. **The launcher and the tools reviewed: fifty-one faults, and a check of them with no emulator.**
+    - What entry 204 did for the models, for `flipperemu` and the programs in
+      `scripts/` (Kara, 2026-12-23): some 27,000 lines of Python, for what a
+      run that goes well does not come to. Thirty-five of the faults were
+      reproduced before they were fixed, the others read to their end.
+    - Eight could lose something of the user's. The undo of a snapshot's load
+      that was killed took the names of the snapshot's files from its note,
+      removed them and moved the device's own back: cut off itself, the next
+      one removed those that were back already (the flash, the card, the
+      keys). The note has only what the device had no file of its own for
+      now. `flash`, `sd`, `enclave reset` and
+      `push` did not begin with that undo, and lost their work to the next
+      `run`, which does. `sd --resources` emptied the card before it opened
+      the resources. `flash --erase-all` erased before it looked whether the
+      image fits, and a `.dfu` or an ELF that was cut short was flashed as
+      far as it went. `run --print-cmd -f FILE` flashed FILE, into a device
+      that runs too. `gpio watch` had one name for two things: with a pin
+      that pulses it removed the record that the user had running, or left
+      its own running. And where a file system knows of no holes in files
+      (`lseek` refuses SEEK_DATA), a snapshot's copies were zeros: only ENXIO
+      says that the rest is a hole.
+    - QEMU's monitor drops what is past 4095 characters of a line and carries
+      out the rest. An infrared signal of more than some 950 marks and spaces
+      (`ir NEC 4 8 --repeat 14`) was cut, and as the echo was cut too, the
+      whole of it was taken for an answer: eight megabytes on the terminal.
+      `/machine/ir` takes `file:PATH` now, as the radio does. The client
+      refuses a line that is too long, or two lines in one.
+    - The monitor's client took no answer in five seconds for the answer
+      "nothing", which is what a command that went well says, and the late one
+      for the next command's. It says so now, and closes the connection. And
+      a property came with its JSON escapes: a project in a folder with an é
+      in its name did not find what the virtual readers had read.
+    - Said and not done: Ctrl-C at the last file of an `update` ("stopping
+      after this piece") installed the package; a serial port that failed as
+      the card was pulled for `push --card` left it out of the slot; an app
+      that took the USB port a moment after it was started was a failure;
+      `stop` said "stopped" of an emulator that was still there after ten
+      seconds; the log level that an update lent the updater stayed when that
+      did not set one, and the message blamed the updater for it.
+    - Files that people share. A remote's signals were told apart by the
+      comment that the firmware writes between them, which files made by hand
+      have not (or have inside a signal): the wrong button was sent, or none
+      found. A signal is from its `name` to the next one's, as the firmware
+      reads it. `Bit: 2000000000` in a `.sub`, `Pages total: 3000000` in a
+      `.nfc` were made, until the memory was full; a DESFire's free memory of
+      more than three bytes, a Proxmark3's JSON that is a list, were
+      tracebacks; and a name with an escape sequence in it reached the
+      terminal. Every line of a card's file in turn, gone or with something
+      else in it, is a card or a sentence now (the ISO15693 reader had five
+      lines more that went through as they were, which the review had
+      missed). A Princeton key's guard time out of 15 to 72 is 30, as in the
+      firmware. A Proxmark3's dump of a MIFARE Ultralight C was a plain
+      Ultralight.
+    - An IQ recording ended with its last block in the filter: its last pulses
+      were not heard. (A silence of zeros after it brought them out, and
+      opened the squelch on what noise the recording ended in: no noise is as
+      quiet as that. It is given the rest of the block alone.) `--loop` went
+      round in an empty one for ever, and with I and Q changed after half a
+      sample.
+    - No text of a shared file gets into a command of the monitor's (looked
+      for: `migrate "exec:"` would run what is in it): cards, tags and
+      signals go by a file in the device's folder, the rest is numbers.
+    - The window. A command that was asked for as another was done began
+      beside the next in the queue, and one of the two lost its answer. While
+      the updater worked, Left + Back and the bench's buttons were kept, and
+      acted when it was over. A firmware dropped on it during a snapshot's
+      load stopped that load, and was flashed at the next power-off. The
+      phone's thread ended with the first service it did not find.
+    - The tools: the fuzzer ended without a word of the input that had taken
+      the serial port away, and began from its first seed alone without
+      coverage; `fe_msc.py` wrote an image with a hole in it when the drive
+      sent less than it was asked for; the line table of an app lacked its
+      first address (`readelf` writes 0 without 0x); `usbip_attach.py
+      --watch` took a device that had no address yet for one that was gone
+      (by the kernel's source: it needs root to try); and two lines did not
+      compile with a Python before 3.12.
+    - `scripts/launcher_check.py`: the launcher as a module, with stand-ins
+      for the emulator, the firmware's CLI, the launcher itself behind the
+      window. 114 checks in some fifteen seconds; all but the few that say
+      what still works fail on the code as it was. The undo is cut off at
+      each of its steps in turn.
+    - The fixes had a review of their own, and the fixes to that another one:
+      sixteen things that they had made or laid open. The undo wrote its note
+      anew before it moved anything, so that a load that had filled the disk
+      could not be undone: it has nothing to write now, and ends the undo of
+      an older launcher's that was cut off, too. A load that went wrong before
+      its emulator started kept its lock for as long as the window was open. A
+      save whose emulator gave no answer left the Flipper paused, on a
+      connection that had been closed for it. (Let go, it would have been
+      stopped again by QEMU, which was at that save still: `migrate_cancel`
+      comes first now. Three saves broken off in the middle on the official
+      1.5.1, and it ran on after each; a whole one after them was loaded.) A
+      second Ctrl-C while a load is given up put the device's files back
+      beside an emulator that was on its way out, which writes the NVRAM as it
+      goes, by its name: it is gone first now. A picture saved as `shot` took
+      the place of `shot.png` without a question. And, from the checks on a
+      busy computer: an app that crashes as it is asked to close was said to
+      be late when the firmware took more than fifteen seconds to start again,
+      with the reason in its log.
+    - On the firmware. On the official 1.5.1: the smoke test, apps 32, files
+      55, `wait` 39, the window 79 and its skip, updates 38, snapshots 68, the
+      fuzzer 21, coverage 31, NFC 25 and its emulation 26, Sub-GHz 12, BLE 32,
+      GPIO 112, `ufbt` 34, iButton, RFID, the NFC link and the radio bridge:
+      all of theirs. The smoke test and the app check on Momentum, Unleashed,
+      RogueMaster and the dev build, and `msc_check.py`'s 18 on Momentum. An
+      infrared signal of 30 frames, 2039 marks and spaces, was heard whole.
+      Eighteen loads of a snapshot were cut off with Ctrl-C twice, from 0 to
+      1.5 s after they began: the flash, the card, the NVRAM, the keys and
+      `device.json` were the device's own after each, byte for byte, or the
+      snapshot's where the load was through by then.
+    - What did not come to its end: other programs had the computer (a load of
+      40 to 130 on 16 threads). `uart_check.py` has 82 to 84 of its 86 there:
+      the others are given "well under a second", or a line's second at 9600
+      baud, by the wall clock. The update check on Unleashed ran out of its
+      ten minutes with the updater still unpacking, and the window's there
+      found Bluetooth off, its key pressed two seconds after the app was asked
+      for (it waits for the app now). These three want a quieter computer.
+
 ## Things that were right the first time (and why)
 
 - **The ST25R3916 frame model.** `nfc scanner` found the first virtual NTAG215 on the
