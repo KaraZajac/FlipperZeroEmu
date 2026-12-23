@@ -15,6 +15,10 @@
 
 Needs mkfs.vfat (dosfstools) and mcopy/mmd (mtools); no root, no loop mounts.
 The image size must be a power of two (QEMU's SD model requires it).
+
+With --force the new card takes the place of the image that is there when it
+is whole, and not before: resources that are not there, or are damaged, leave
+the old card as it was.
 """
 import argparse
 import io
@@ -25,6 +29,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import zlib
 
 
 def heatshrink_decode(data: bytes, window_sz2: int, lookahead_sz2: int) -> bytes:
@@ -82,7 +87,7 @@ def safe_extract(tar: tarfile.TarFile, dest: pathlib.Path, strip: str = ""):
     dest = dest.resolve()
     for m in tar.getmembers():
         name = m.name
-        if strip and name.startswith(strip):
+        if strip and (name + "/").startswith(strip):    # (the folder too)
             name = name[len(strip):]
         name = name.lstrip("/")
         if not name or name in (".", "./"):
@@ -145,8 +150,11 @@ def main() -> int:
     args = ap.parse_args()
 
     img = pathlib.Path(args.image)
-    size = parse_size(args.size)
-    if size & (size - 1):
+    try:
+        size = parse_size(args.size)
+    except (ValueError, IndexError):
+        size = 0
+    if size <= 0 or size & (size - 1):
         print("size must be a power of two", file=sys.stderr)
         return 2
     if img.exists() and not args.force:
@@ -162,30 +170,53 @@ def main() -> int:
             print(f"overlay {d} is not a directory", file=sys.stderr)
             return 2
 
-    with open(img, "wb") as f:
-        f.truncate(size)                            # sparse
-    subprocess.run(["mkfs.vfat", "-F", "32", "-n", "FLIPPER", str(img)],
-                   check=True, stdout=subprocess.DEVNULL)
-
-    if args.resources or args.overlay:
-        env = dict(os.environ, MTOOLS_SKIP_CHECK="1")
-        with tempfile.TemporaryDirectory(prefix="fe-sd-") as tmp:
-            stage = pathlib.Path(tmp)
+    with tempfile.TemporaryDirectory(prefix="fe-sd-") as tmp:
+        stage = pathlib.Path(tmp)
+        try:
             if args.resources:
                 stage_resources(pathlib.Path(args.resources), stage)
-            for d in args.overlay:                      # applied over resources
-                shutil.copytree(d, stage, dirs_exist_ok=True)
-            entries = sorted(stage.iterdir())
-            if entries:
-                subprocess.run(["mcopy", "-s", "-Q", "-i", str(img),
-                                *map(str, entries), "::/"], check=True, env=env)
-            nfiles = sum(1 for _ in stage.rglob("*") if _.is_file())
+        except OSError as e:
+            print(f"{args.resources}: {e.strerror or e}", file=sys.stderr)
+            return 2
+        except (tarfile.TarError, EOFError, zlib.error, ValueError,
+                IndexError) as e:
+            why = (str(e) or type(e).__name__).splitlines()[0].rstrip(":")
+            print(f"{args.resources}: no resources for a card: {why}",
+                  file=sys.stderr)
+            return 2
+        for d in args.overlay:                      # applied over resources
+            shutil.copytree(d, stage, dirs_exist_ok=True)
+        nfiles = sum(1 for p in stage.rglob("*") if p.is_file())
+        real = img.resolve()                        # (a link stays a link)
+        new = real.with_name(real.name + ".new")
+        try:
+            fill(new, size, sorted(stage.iterdir()))
+            os.replace(new, real)
+        except subprocess.CalledProcessError as e:
+            print(f"{img}: `{e.cmd[0]}` failed (exit status {e.returncode})",
+                  file=sys.stderr)
+            return 2
+        finally:
+            new.unlink(missing_ok=True)
+    if args.resources or args.overlay:
         src = args.resources or "overlay only"
         extra = f" + {len(args.overlay)} overlay(s)" if args.overlay and args.resources else ""
         print(f"{img}: {size >> 20} MiB FAT32, {nfiles} files from {src}{extra}")
     else:
         print(f"{img}: {size >> 20} MiB FAT32, empty")
     return 0
+
+
+def fill(img, size, entries):
+    """A card's image with these files and folders on it"""
+    with open(img, "wb") as f:
+        f.truncate(size)                            # sparse
+    subprocess.run(["mkfs.vfat", "-F", "32", "-n", "FLIPPER", str(img)],
+                   check=True, stdout=subprocess.DEVNULL)
+    if entries:
+        subprocess.run(["mcopy", "-s", "-Q", "-i", str(img),
+                        *map(str, entries), "::/"], check=True,
+                       env=dict(os.environ, MTOOLS_SKIP_CHECK="1"))
 
 
 if __name__ == "__main__":

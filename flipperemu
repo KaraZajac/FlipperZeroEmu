@@ -97,6 +97,7 @@ import sys
 import tarfile
 import threading
 import time
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parent
 REKEYED_OVERLAY = ROOT / "keystores" / "overlay"   # re-keyed Sub-GHz keystores
@@ -128,9 +129,20 @@ def parse_dfu(data: bytes):
         off += 274
         for _ in range(nel):
             addr, size = struct.unpack_from("<II", data, off)
-            out.append((addr, data[off + 8:off + 8 + size]))
+            out.append((addr, whole(data, off + 8, size, addr)))
             off += 8 + size
     return out
+
+
+def whole(data, at, size, addr):
+    """`size` bytes of a firmware file, for `addr`.  ValueError: they are not
+    all there (a download that was cut short; the part that is there would
+    be flashed, and crash)"""
+    part = data[at:at + size]
+    if len(part) != size:
+        raise ValueError(f"it ends early: {len(part)} of the {size} bytes "
+                         f"for {addr:#x} are there")
+    return part
 
 
 def parse_elf(data: bytes):
@@ -144,7 +156,7 @@ def parse_elf(data: bytes):
         p_type, p_off, _vaddr, p_paddr, p_filesz = struct.unpack_from(
             "<IIIII", data, phoff + i * phentsize)
         if p_type == 1 and p_filesz and FLASH_BASE <= p_paddr < FLASH_BASE + FLASH_SIZE:
-            out.append((p_paddr, data[p_off:p_off + p_filesz]))
+            out.append((p_paddr, whole(data, p_off, p_filesz, p_paddr)))
     if not out:
         raise ValueError("ELF has nothing to load into flash")
     return out
@@ -161,7 +173,7 @@ def load_firmware(path: pathlib.Path):
     except tarfile.TarError:
         sys.exit(f"{path}: not an update package (a .tgz with a firmware.dfu "
                  "in it)")
-    except (struct.error, IndexError, KeyError):
+    except (struct.error, IndexError, KeyError, EOFError, zlib.error):
         sys.exit(f"{path}: not a firmware that can be flashed: it ends early, "
                  "or is damaged")
     except ValueError as e:
@@ -171,6 +183,8 @@ def load_firmware(path: pathlib.Path):
 def read_firmware(path: pathlib.Path):
     raw = path.read_bytes()
     name = path.name.lower()
+    if not raw:
+        raise ValueError("it is empty")
     if raw[:4] == b"\x7fELF":
         return parse_elf(raw), raw, None, path.name
     if raw[:5] == b"DfuSe":
@@ -278,6 +292,9 @@ class Device:
         # two emulators (or mtools) on one flash/SD image corrupt it
         if self.running():
             sys.exit(f"[{self.name}] is running: ./flipperemu -d {self.name} stop first")
+        # ... and what is done to a snapshot's files, where its load was
+        # killed, would be undone with them by the next start
+        snap_undo(self)
 
     def info(self):
         try:
@@ -292,21 +309,27 @@ class Device:
 
     def program(self, fw: pathlib.Path, erase_all: bool = False):
         elements, elf, resources, label = load_firmware(fw)
+        for addr, data in elements:     # (before the old firmware is touched)
+            if addr < FLASH_BASE or addr + len(data) > SECURE_START:
+                sys.exit(f"{fw}: not flashed: it has {len(data)} bytes for "
+                         f"{addr:#x}, and a firmware's part of the flash is "
+                         f"{FLASH_BASE:#x} to {SECURE_START - 1:#x} (CPU2's "
+                         "radio stack is above it)")
         self.dir.mkdir(parents=True, exist_ok=True)
-        if not self.flash.exists() or erase_all:
-            self.flash.write_bytes(b"\xff" * FLASH_SIZE)
-        img = bytearray(self.flash.read_bytes().ljust(FLASH_SIZE, b"\xff"))
+        old = self.flash.read_bytes() \
+            if self.flash.exists() and not erase_all else b""
+        img = bytearray(old.ljust(FLASH_SIZE, b"\xff"))
         # like DFU: erase every touched 4 KiB page first, then program
         for addr, data in elements:
-            if addr < FLASH_BASE or addr + len(data) > SECURE_START:
-                raise ValueError(f"element {addr:#x}+{len(data)} outside user flash")
             off = addr - FLASH_BASE
             first, last = off // 4096, (off + len(data) - 1) // 4096
             img[first * 4096:(last + 1) * 4096] = b"\xff" * ((last - first + 1) * 4096)
         for addr, data in elements:
             off = addr - FLASH_BASE
             img[off:off + len(data)] = data
-        self.flash.write_bytes(img)
+        new = self.flash.with_name("flash.new")
+        new.write_bytes(img)            # (a full disk: the old one is whole)
+        os.replace(new, self.flash)
         if elf:
             self.elf.write_bytes(elf)
         elif self.elf.exists():
@@ -316,7 +339,8 @@ class Device:
         self.save_info(firmware=label, source=str(fw.resolve()),
                        flashed=time.strftime("%Y-%m-%d %H:%M:%S"),
                        bytes=sum(len(d) for _, d in elements),
-                       **({"resources": str(resources.resolve())} if resources else {}))
+                       # (None too: not those of the firmware before it)
+                       resources=str(resources.resolve()) if resources else None)
         return label, resources
 
     def make_sd(self, resources=None, size="512M", force=False, overlay=None):
@@ -335,7 +359,10 @@ class Device:
             cmd += ["--overlay", str(d)]
         if force:
             cmd.append("--force")
-        subprocess.run(cmd, check=True)
+        had = self.sd.exists()
+        if subprocess.run(cmd).returncode:      # (it said why)
+            sys.exit(f"[{self.name}] no card was made"
+                     + (": the one it has is as it was" if had else ""))
 
 
 def find_resources_for(fw: pathlib.Path):
@@ -1443,7 +1470,6 @@ def cmd_run(args):
             return run_detached(dev)
         if args.detach and args.serial == "stdio":
             args.serial = "null"        # (the log is `flipperemu log`'s to show)
-        snap_undo(dev)
     if args.radio_stack and not args.print_cmd:
         # a CPU2 from the factory with that stack: what its FUS kept goes
         dev.radio_state.unlink(missing_ok=True)
@@ -1458,11 +1484,15 @@ def cmd_run(args):
     window = pick_window(args)
     if window == "qt" and not args.print_cmd:
         need_display()
-    if args.firmware:
+    if args.firmware and args.print_cmd:
+        print(f"[{dev.name}] --print-cmd only prints: {args.firmware} is not "
+              f"flashed (`./flipperemu -d {dev.name} flash` does that)",
+              file=sys.stderr)
+    elif args.firmware:
         fw = pathlib.Path(args.firmware)
         label, resources = dev.program(fw, args.erase_all)
         print(f"[{dev.name}] flashed {label}")
-        if not dev.sd.exists() and not args.no_sd and not args.print_cmd:
+        if not dev.sd.exists() and not args.no_sd:
             resources = resources or find_resources_for(fw)
             if (not resources and fw.suffix == ".elf"
                     and source_tree(fw.resolve().parent)):
@@ -1474,7 +1504,7 @@ def cmd_run(args):
                       f"{fw.parent / 'resources'}` makes its card again from "
                       "them", flush=True)
             dev.make_sd(resources)
-    if not dev.flash.exists():
+    if not dev.flash.exists() and not (args.print_cmd and args.firmware):
         sys.exit(f"[{dev.name}] nothing flashed yet: ./flipperemu run -f <firmware>")
     if args.print_cmd:
         print(" ".join(qemu_cmd(dev, args, window, gauge)))
@@ -1735,6 +1765,11 @@ def cmd_stop(args):
         if not dev.monitor.exists():
             break
         time.sleep(0.1)
+    else:
+        if dev.running():
+            pid = (run_noted(dev) or {}).get("pid")
+            sys.exit(f"[{dev.name}] it was told to stop, and still runs after "
+                     "10 s" + (f" (process {pid})" if pid else ""))
     print(f"[{dev.name}] stopped")
     return 0
 
@@ -2292,6 +2327,7 @@ def copy_file(src, dst):
     """A copy that is the user's alone.  Where the file system can (btrfs,
     XFS) the two share their data and the copy costs nothing; elsewhere a
     file's holes stay holes (a card's image is mostly one)."""
+    import errno
     import fcntl
     s = os.open(src, os.O_RDONLY)
     try:
@@ -2308,8 +2344,10 @@ def copy_file(src, dst):
                 try:
                     at = os.lseek(s, at, os.SEEK_DATA)
                     end = os.lseek(s, at, os.SEEK_HOLE)
-                except OSError:         # a hole from here to the end
-                    break
+                except OSError as e:
+                    if e.errno == errno.ENXIO:
+                        break           # a hole from here to the end
+                    end = size          # a file system that knows of no holes
                 os.lseek(s, at, os.SEEK_SET)
                 os.lseek(d, at, os.SEEK_SET)
                 while at < end:
@@ -2430,29 +2468,62 @@ def snap_find(dev, name):
                      "one of a device that runs"))
 
 
+def snap_hold(aside):
+    """The folder of a load that is under way, locked as long as its launcher
+    lives: a descriptor.  BlockingIOError: another launcher has it"""
+    import fcntl
+    fd = os.open(aside, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise
+    except OSError:                     # a file system without locks
+        pass
+    return fd
+
+
+def snap_note(aside, load):
+    """What a load has done so far, in its folder: whole, or as it was"""
+    (aside / "load.tmp").write_text(json.dumps(load) + "\n")
+    os.replace(aside / "load.tmp", aside / "load.json")
+
+
 def snap_undo(dev, quiet=False):
     """A load that ended badly, or was killed, has the device's own files
     in a folder aside, and the snapshot's in their places: back with them.
     (The folder's note has the names of the snapshot's files once all of
     the device's own are aside, and not before: a load that got no further
     than that has put nothing in their places, and what is still in the
-    device's folder is the device's.)"""
+    device's folder is the device's.)
+
+    This can be cut off itself, anywhere, and is done again then: the note
+    has only what the device had no file of its own for before the first of
+    them goes back, and none that is back is taken for the snapshot's."""
     aside = dev.dir / SNAP_ASIDE
-    if not aside.is_dir():
-        return
     try:
-        put = json.loads((aside / "load.json").read_text())
-    except (OSError, ValueError):
-        put = {}
-    for name in put.get("files") or []:
+        hold = snap_hold(aside)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except BlockingIOError:
+        sys.exit(f"[{dev.name}] a snapshot is being loaded on it just now")
+    try:
         try:
-            (dev.dir / pathlib.Path(name).name).unlink()
-        except OSError:
-            pass
-    for path in aside.iterdir():
-        if path.name not in ("load.json", "load.tmp"):
+            put = json.loads((aside / "load.json").read_text())
+        except (OSError, ValueError):
+            put = {}
+        own = [path for path in aside.iterdir()
+               if path.name not in ("load.json", "load.tmp")]
+        put["files"] = sorted({pathlib.Path(n).name for n in put.get("files")
+                               or []} - {path.name for path in own})
+        snap_note(aside, put)
+        for name in put["files"]:
+            (dev.dir / name).unlink(missing_ok=True)
+        for path in own:                # (in the place of the snapshot's)
             os.replace(path, dev.dir / path.name)
-    shutil.rmtree(aside)
+        shutil.rmtree(aside)
+    finally:
+        os.close(hold)
     if not quiet:
         print(f"[{dev.name}] a load of the snapshot {put.get('snapshot', '?')} "
               "did not come to its end: the device's files are as they were "
@@ -2722,8 +2793,9 @@ def snapshot_load(args, dev, session=None):
     gone = dev.dir / (SNAP_ASIDE + ".old")
     shutil.rmtree(gone, ignore_errors=True)     # (a load killed at its end)
     aside.mkdir(mode=0o700)
+    hold = snap_hold(aside)             # (no other command undoes this one)
     load = {"snapshot": name}
-    (aside / "load.json").write_text(json.dumps(load) + "\n")
+    snap_note(aside, load)
     fresh = session is None
     if fresh:
         session = Session(dev, run, window)
@@ -2738,8 +2810,7 @@ def snapshot_load(args, dev, session=None):
         # from here on the files of these names in the device's folder are
         # the snapshot's, and snap_undo() removes them
         load["files"] = [path.name for path in put]
-        (aside / "load.tmp").write_text(json.dumps(load) + "\n")
-        os.replace(aside / "load.tmp", aside / "load.json")
+        snap_note(aside, load)
         for path in put:
             if (snap / path.name).is_file():
                 copy_file(snap / path.name, path)
@@ -2771,6 +2842,8 @@ def snapshot_load(args, dev, session=None):
                     stale.unlink()
                 except FileNotFoundError:
                     pass
+        os.close(hold)
+        if not done:
             snap_undo(dev, quiet=True)
     if "pty" in (run.usb, run.lpuart, run.serial):
         usb_helpers(dev, session.proc, run.usb, None)
@@ -3582,12 +3655,13 @@ def gpio_watch(dev, pins, words, seconds):
                                              zip(part, part[1:]) if a[1] == "high")
                                          for part in (last[:5], last[4:])]
                                 now = (4e9 / span, 100 * sum(highs) / span)
-                                was = said.get(pin)
+                                told = said.get(pin)
                                 hidden += 1
                                 if abs(2 * half - span) > span / 50 or \
                                         abs(highs[0] - highs[1]) > span / 100 or \
-                                        (was and abs(now[0] - was[0]) < was[0] / 50
-                                         and abs(now[1] - was[1]) < 1):
+                                        (told and abs(now[0] - told[0])
+                                         < told[0] / 50
+                                         and abs(now[1] - told[1]) < 1):
                                     since[pin] = ns
                                     continue
                                 said[pin] = now
@@ -5734,6 +5808,7 @@ def open_card(dev):
     if dev.running():
         cli = open_cli(dev)
         return fe_files.CliFiles(cli), cli.close
+    snap_undo(dev)                      # (its own card, not a snapshot's)
     if not dev.sd.exists():
         sys.exit(f"[{dev.name}] has no SD card: `./flipperemu -d {dev.name} sd` "
                  "makes one")
@@ -7222,7 +7297,9 @@ def cmd_enclave(args):
         # the emulator reads the file at start and rewrites it from memory
         dev.refuse_if_running()
         dev.dir.mkdir(parents=True, exist_ok=True)
-    elif not dev.enclave.exists():
+    elif not dev.running():
+        snap_undo(dev)                  # (its own keys, not a snapshot's)
+    if action not in ("reset", "blank") and not dev.enclave.exists():
         sys.exit(f"[{dev.name}] no enclave yet: the first run makes one, with "
                  "FlipperEmu's factory keys")
     return fe_enclave.main(["enclave", action, str(dev.enclave), *args.action[1:]],
