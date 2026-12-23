@@ -9,19 +9,40 @@
 
 Start the emulator with:  -monitor unix:SOCK,server=on,wait=off
 """
+import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import time
 
 # Linux has a client wait (EAGAIN) while the listening socket's backlog is
-# full, the monitor busy with another; macOS refuses it (ECONNREFUSED).
+# full, the monitor busy with another; macOS refuses it (ECONNREFUSED), as
+# both do at a socket that an emulator which is gone has left behind.
 BUSY = (ConnectionRefusedError,) if sys.platform == "darwin" else ()
 
 KEYS = {"ok": "ret", "back": "backspace", "up": "up", "down": "down",
         "left": "left", "right": "right"}
+
+
+def emulator_alive(folder):
+    """Is the QEMU that a device's run.json names still running, and is it a
+    QEMU?  None: nothing in the folder says which it is (it was started by
+    hand, or is only just starting)"""
+    try:
+        with open(os.path.join(folder, "run.json")) as f:
+            pid = int(json.load(f)["pid"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    try:
+        os.kill(pid, 0)
+    except (OSError, OverflowError):
+        return False
+    out = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)],
+                         capture_output=True, text=True).stdout
+    return "qemu-system-arm" in out
 
 
 class Monitor:
@@ -37,8 +58,10 @@ class Monitor:
                 break
             except (BlockingIOError, *BUSY) as e:   # others wait for it already
                 self.s.close()
-                if isinstance(e, ConnectionRefusedError) and not os.path.exists(path):
-                    raise
+                if isinstance(e, ConnectionRefusedError) and (
+                        not os.path.exists(path) or
+                        emulator_alive(os.path.dirname(path)) is False):
+                    raise               # nobody is there, as Linux says it
                 if time.time() > end:
                     raise ConnectionError(
                         f"{path}: the monitor is busy; another client has it "

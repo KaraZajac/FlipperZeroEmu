@@ -18,7 +18,8 @@ because 0008 builds on it in the same file) is refused with the way out, and
 so is a file that is not this QEMU's: both without a change to the tree.  A
 build whose meson does not run (the system's Python was upgraded under its
 venv) is configured again before it is built, with --build too, and then
-not again.  Last, the tree in third_party/ here: it has every patch and
+not again.  A Mac, by its `uname` and its `brew`: Homebrew's tools, from
+wherever that says it is.  Last, the tree in third_party/ here: it has every patch and
 nothing else in those files.  Exit status 0 = pass.
 """
 import hashlib
@@ -253,6 +254,29 @@ def main():
                   "configured again",
                   code == 0 and built and len(ran) == 1
                   and "configuring again" not in out, out)
+
+        # a Mac, by its uname and its brew: Homebrew is in /opt/homebrew or
+        # in /usr/local, and the script asks brew
+        s = Stand(work, "mac", PATCHES)
+        prefix, bins = work / "homebrew", work / "mac-bin"
+        bins.mkdir()
+        for name, text in (("uname", "echo Darwin"),
+                           ("brew", f'[ "$1" = --prefix ] && echo "{prefix}"'),
+                           ("ninja", 'echo "ninja $*"\necho "PATH=$PATH"\n'
+                                     'echo "PKG=$PKG_CONFIG_PATH"')):
+            (bins / name).write_text(f"#!/bin/sh\n{text}\n")
+            (bins / name).chmod(0o755)
+        s.env["PATH"] = f"{bins}:{s.env['PATH']}"
+        s.env["PKG_CONFIG_PATH"] = "/elsewhere"
+        code, applied, built, out = s.run()
+        want = [f"{prefix}/bin"] + [f"{prefix}/opt/{g}/libexec/gnubin"
+                                    for g in ("gpatch", "gnu-sed", "coreutils")]
+        check("on a Mac whose Homebrew is in another place than Apple "
+              "silicon's: its GNU tools and its pkg-config's folders come "
+              "first, from where brew says",
+              code == 0 and built and f"PATH={':'.join(want)}:{bins}:" in out
+              and f"PKG={prefix}/lib/pkgconfig:{prefix}/share/pkgconfig:"
+              "/elsewhere\n" in out and "/opt/homebrew" not in out, out)
 
         left = sorted(p.name for p in (work / "tmp").iterdir())
         check("no copy of the script's left in the temporary folder, after a "

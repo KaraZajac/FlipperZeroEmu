@@ -331,19 +331,20 @@ Homebrew has what the build and the launcher need, and the steps are the same:
 brew install ninja pkgconf glib pixman coreutils gnu-sed gpatch dtc libslirp dosfstools mtools
 scripts/setup_qemu.sh                         # QEMU with Cocoa and CoreAudio
 python3 -m venv .venv && .venv/bin/pip install PySide6 Pillow numpy
-PATH="$PWD/.venv/bin:/opt/homebrew/sbin:$PATH" ./flipperemu run -f …
+PATH="$PWD/.venv/bin:$(brew --prefix)/sbin:$PATH" ./flipperemu run -f …
 ```
 
 Keep the checkout at a short path (`~/FlipperEmu`): a device's sockets are in
 `devices/NAME/`, and a Unix socket's path has at most 103 bytes on macOS. `run` says
 when a name is too long. USB/IP (`--usbip`, `scripts/usbip_attach.py`) needs Linux's
 `vhci-hcd`, so the emulated Flipper does not appear on a Mac's USB: its CLI and RPC are
-at `./flipperemu cli` and on the pty `devices/NAME/usb.tty`. Verified on macOS 27.3 on
-Apple silicon: `scripts/smoke_test.py` passes in full on the official 1.5.1 and on a
-Momentum dev build; the window opens with its sound, and `update` installs a package.
-The machine's clock keeps out what a busy computer takes from the emulated CPU on
-Linux only: on a Mac it goes by the host's time, so the checks there want a computer
-that is not busy otherwise (PLAN.md).
+at `./flipperemu cli` and on the pty `devices/NAME/usb.tty`. An Intel Mac has Homebrew
+in another folder, which the script asks `brew` for; it was not tried on one. Verified
+on macOS 27.3 on Apple silicon: `scripts/smoke_test.py` passes in full on the official
+1.5.1 and on a Momentum dev build; the window opens with its sound, and `update`
+installs a package. The machine's clock keeps out what a busy computer takes from the
+emulated CPU on Linux only: on a Mac it goes by the host's time, so the checks there
+want a computer that is not busy otherwise (PLAN.md).
 
 ### Your own builds and other firmwares
 
@@ -962,8 +963,8 @@ The screen as text is two pixels to a character (`▀`, `▄`, `█` and a blank
 reference is a text file in the app's repository, with `?` where the screen may
 differ. `examples/hello/test.sh FIRMWARE` is such a test, and
 [docs/DEVELOPING.md](docs/DEVELOPING.md#a-test-that-runs-by-itself) goes through it.
-`scripts/wait_check.py FIRMWARE` checks all of it: 38 checks on the four release
-firmwares, and 40 on the debug build.
+`scripts/wait_check.py FIRMWARE` checks all of it: 39 checks on the four release
+firmwares, and 41 on the debug build.
 
 ### Smoke-testing a build
 
@@ -1011,7 +1012,7 @@ scripts/enclave_check.py -f FIRMWARE     # and the enclave through the firmware 
 
 And for the setup itself, `scripts/setup_check.py`: what `scripts/setup_qemu.sh` makes
 of a source tree that has all, some or none of the patches in `qemu/patches`, and
-whether the tree here has them all (58 checks in about thirty seconds; it builds nothing
+whether the tree here has them all (61 checks in about thirty seconds; it builds nothing
 and starts no emulator). A tree with a `.rej` file in it is one that the script, as it
 was until 2026-11-11, patched twice: the script says so now, and how to start over.
 After an upgrade of the system's Python (3.14 to 3.15, say), the build's meson stops

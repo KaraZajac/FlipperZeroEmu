@@ -1648,8 +1648,8 @@ wait, which a release build has to name as a restart after a crash and a debug b
 as a halt, within seconds; a device stopped under a wait; and `run --detach`: back
 when the emulator is up, refused for a device that runs, one line and no device left
 for a firmware that is not there or is none, and no launcher left after `stop`. It
-passes on the official 1.5.1, Momentum, Unleashed and RogueMaster (38 checks), and
-on a debug build of the official firmware (40).
+passes on the official 1.5.1, Momentum, Unleashed and RogueMaster (39 checks), and
+on a debug build of the official firmware (41).
 
 A recording is checked where the screen is: `scripts/smoke_test.py` runs
 `./flipperemu record` for four seconds with two key presses and has Pillow read the

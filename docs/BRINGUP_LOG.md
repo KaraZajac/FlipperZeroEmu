@@ -6973,6 +6973,23 @@ big lock, entry 92).
     - Firmware bug FW-25 came with the MIFARE Ultralight: the firmware
       answers for the page after a tag's last one.
 
+205. **Two things of a Mac's, written on Linux.**
+    - What was left of PR #2's review (entry 200). `setup_qemu.sh` had
+      Homebrew's folder as Apple silicon has it, `/opt/homebrew`; on an Intel
+      Mac it is `/usr/local`, and the GNU tools that the script needs were not
+      found. It asks `brew --prefix` now, and looks in both places for a brew
+      that is not on the PATH.
+    - macOS refuses a client at a monitor that is busy with another, where
+      Linux has it wait, and a socket that an emulator left behind as it died
+      refuses as well. Every command waited five seconds for that one and
+      called it busy. It is told by the process in the device's `run.json`
+      now: gone, and it is refused at once, as on Linux.
+    - No Mac was at hand. `setup_check.py` runs the script with a `uname` and a
+      `brew` of its own (61 checks), and `wait_check.py` has a socket that
+      refuses, with a process behind it and without (39, on the debug build
+      41). Neither is a run on a Mac: that is still to do, on an Intel one for
+      the first.
+
 ## Things that were right the first time (and why)
 
 - **The ST25R3916 frame model.** `nfc scanner` found the first virtual NTAG215 on the

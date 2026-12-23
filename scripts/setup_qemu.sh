@@ -15,13 +15,20 @@ set -euo pipefail
 
 # macOS: the GNU tools this script uses (sha256sum, sed -i, patch's
 # --no-backup-if-mismatch) from Homebrew's gnubin folders, and Homebrew's
-# pkg-config ahead of any other (Anaconda's finds its own glib).
+# pkg-config ahead of any other (Anaconda's finds its own glib).  Where
+# Homebrew is, brew says: /opt/homebrew on Apple silicon, /usr/local on an
+# Intel Mac; both are looked in when it is not on the PATH.
 if [[ "$(uname -s)" == Darwin ]]; then
-    for g in coreutils gnu-sed gpatch; do
-        export PATH="/opt/homebrew/opt/$g/libexec/gnubin:$PATH"
+    for b in "$(command -v brew || true)" /opt/homebrew/bin/brew /usr/local/bin/brew; do
+        [[ -n "$b" && -x "$b" ]] || continue
+        BREW="$("$b" --prefix)"
+        for g in coreutils gnu-sed gpatch; do
+            export PATH="$BREW/opt/$g/libexec/gnubin:$PATH"
+        done
+        export PATH="$BREW/bin:$PATH"
+        export PKG_CONFIG_PATH="$BREW/lib/pkgconfig:$BREW/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        break
     done
-    export PATH="/opt/homebrew/bin:$PATH"
-    export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 fi
 
 QEMU_VERSION="${QEMU_VERSION:-11.1.3}"

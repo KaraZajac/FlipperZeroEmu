@@ -248,22 +248,12 @@ class Device:
         except ConnectionRefusedError:
             # macOS refuses a client while the monitor is busy with another
             # (Linux has it wait): is this run's QEMU alive?
-            return sys.platform == "darwin" and self.run_pid_alive()
+            from fe_monitor import emulator_alive
+            return sys.platform == "darwin" and bool(emulator_alive(self.dir))
         except OSError:
             return False
         finally:
             s.close()
-
-    def run_pid_alive(self):
-        """Is the QEMU of run.json still running, and is it a QEMU?"""
-        try:
-            pid = json.loads(self.run_file.read_text())["pid"]
-            os.kill(pid, 0)
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        out = subprocess.run(["ps", "-o", "comm=", "-p", str(pid)],
-                             capture_output=True, text=True).stdout
-        return "qemu-system-arm" in out
 
     def held(self):
         """What the commands last held to it: {'nfc': label, 'rfid': ..}"""

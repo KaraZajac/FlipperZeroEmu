@@ -19,13 +19,17 @@ after a crash (the firmware's NFC app, closed while it reads: a release build
 starts again, a debug build halts), and when the device is stopped under it.
 At the end `run --detach`, which a test starts its Flipper with: back when the
 emulator is up, back at once with one line for a firmware that is not there,
-and no launcher left behind after a `stop`.  Exit status 0 = pass.
+and no launcher left behind after a `stop`.  And a monitor's socket that
+refuses, as macOS has it for a busy one: waited for while the emulator lives.
+Exit status 0 = pass.
 """
 import argparse
+import json
 import os
 import pathlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -33,6 +37,7 @@ import time
 import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import fe_monitor                                           # noqa: E402
 import fe_screen                                            # noqa: E402
 from files_check import ROOT, Bench, CRASH, check, results  # noqa: E402
 import check_limit  # noqa: E402
@@ -316,6 +321,45 @@ def detach_checks(b, work):
           and "not running" in err, f"before: {had}, now: {launchers(b.name)}")
 
 
+def left_behind(work):
+    """macOS refuses a client at a monitor that is busy with another, where
+    Linux has it wait.  So does a socket that an emulator which is gone left
+    behind, on either: that is said at once, and the other waited for"""
+    folder = work / "left"
+    folder.mkdir()
+    path = folder / "monitor.sock"
+    with socket.socket(socket.AF_UNIX) as s:
+        s.bind(str(path))               # (nobody listens there: refused)
+
+    def ask():
+        t0 = time.monotonic()
+        try:
+            fe_monitor.Monitor(str(path), timeout=1.0).close()
+            return "answered", 0
+        except ConnectionRefusedError:
+            return "refused", time.monotonic() - t0
+        except ConnectionError as e:
+            return str(e), time.monotonic() - t0
+
+    was, fe_monitor.BUSY = fe_monitor.BUSY, (ConnectionRefusedError,)
+    (folder / "qemu-system-arm").symlink_to(sys.executable)
+    qemu = subprocess.Popen([str(folder / "qemu-system-arm"), "-c",
+                             "import time; time.sleep(30)"])
+    try:
+        (folder / "run.json").write_text(json.dumps({"pid": qemu.pid}))
+        alive, waited = ask()
+        qemu.kill()
+        qemu.wait()
+        gone, at_once = ask()
+    finally:
+        qemu.kill()
+        fe_monitor.BUSY = was
+    check("a monitor that refuses, as macOS has it: waited for, and called "
+          "busy, while its emulator lives; refused at once when that is gone",
+          "busy" in alive and waited >= 1 and gone == "refused"
+          and at_once < 0.5, f"{alive} ({waited:.1f} s), {gone} ({at_once:.1f} s)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("firmware")
@@ -330,6 +374,7 @@ def main():
               args.timeout)
     work = pathlib.Path(tempfile.mkdtemp(prefix="fe-wait-"))
     try:
+        left_behind(work)
         code, out, err, took = fe(b, "wait", "--timeout", 2)
         check("a device that is not there: not running, exit 1",
               code == 1 and "not running after 2 s" in err, out + err)
