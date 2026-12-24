@@ -7100,13 +7100,15 @@ big lock, entry 92).
       1.5 s after they began: the flash, the card, the NVRAM, the keys and
       `device.json` were the device's own after each, byte for byte, or the
       snapshot's where the load was through by then.
-    - What did not come to its end: other programs had the computer (a load of
-      40 to 130 on 16 threads). `uart_check.py` has 82 to 84 of its 86 there:
+    - Other programs had the computer meanwhile (a load of 40 to 130 on 16
+      threads), and three checks wanted a quieter one. On Unleashed 095 the
+      window's passed then, 80 (it had pressed its key for Bluetooth two
+      seconds after it asked for the app, and waits for the app now), and the
+      update check, 38, which had run out of its ten minutes with the updater
+      still unpacking. `uart_check.py` has 84 of its 86 on the official 1.5.1:
       the others are given "well under a second", or a line's second at 9600
-      baud, by the wall clock. The update check on Unleashed ran out of its
-      ten minutes with the updater still unpacking, and the window's there
-      found Bluetooth off, its key pressed two seconds after the app was asked
-      for (it waits for the app now). These three want a quieter computer.
+      baud, by the wall clock. The check of v0.2.1, run beside it, missed the
+      same two.
 
 ## Things that were right the first time (and why)
 
